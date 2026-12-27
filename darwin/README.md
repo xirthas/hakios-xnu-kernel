@@ -106,6 +106,18 @@ BENCH_RAMDISK=../ios27/root26-darwin.apfs BENCH_CMDLINE="root_apfs=ufs_darwin uf
 The two FIPS values are 27.2's; another build's come from the first boot's log ("In variable" and "MAC
 generated"). The phone's own steps, and what it runs, are in its package's README.
 
+### Fitting the system image in one fastboot download
+
+For a RAM image, set `PRUNE_4G=1` with `--prune` to omit another 13 application bundles.
+This leaves out Podcasts, Maps, Freeform, Music, Books, Journal, Fitness, Games, Apple TV,
+News, Setup, Health and Find My. Keep the ordinary profile if you need the setup assistant
+(`setup=1`). The setting has no effect without `--prune` or with `--metal`.
+
+The limit applies to the complete APFS file, including metadata and free blocks. One Darwin
+27.2 (24B119) build measured 4,284,829,696 bytes, leaving 10,137,599 bytes below the
+4,294,967,295-byte limit. The result depends on the input files. The builder still checks
+the final size. A successful transfer alone does not establish that the system boots.
+
 ## More
 
 - [Documentation/architecture.md](../Documentation/architecture.md): "Darwin user space", and "What is not in this repository".

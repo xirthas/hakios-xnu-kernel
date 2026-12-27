@@ -97,7 +97,7 @@ class Arm64e(unittest.TestCase):
 
 class Pruned(unittest.TestCase):
     def test_what_a_pruned_image_leaves_out(self):
-        for rel in ('Applications/Setup.app/Setup', 'Applications/CollectionsPosterApp.app/x',
+        for rel in ('Applications/Bridge.app/Bridge', 'Applications/CollectionsPosterApp.app/x',
                     'System/Library/Isp/fw.bin', 'System/Library/Fonts/AppFonts/a.ttf',
                     'System/Library/CoreImage/PortraitFilters.cifilter/x.metallib',
                     'System/Library/PrivateFrameworks/CameraEffectsKit.framework/Assets.car'):
@@ -105,10 +105,23 @@ class Pruned(unittest.TestCase):
 
     def test_what_it_keeps(self):
         for rel in ('Applications/Preferences.app/Preferences', 'Applications/Maps.app/Maps', 'Applications/MapsLike.app/x',
+                    'Applications/Setup.app/Setup',
                     'System/Library/CoreImage/PortraitFilters.cifilter/Info.plist',
                     'System/Library/PrivateFrameworks/CameraEffectsKit.framework/Info.plist',
                     'System/Library/Fonts/Core/SFUI.ttf', 'usr/lib/dyld'):
             self.assertFalse(mkimage26.pruned(rel), rel)
+
+    def test_extra_apps_only_for_a_single_download(self):
+        with mock.patch.dict(os.environ, PRUNE_4G='0'):
+            self.assertEqual(mkimage26.pruned_apps(False), mkimage26.PRUNED_APPS)
+        with mock.patch.dict(os.environ, PRUNE_4G='1'):
+            self.assertEqual(mkimage26.pruned_apps(True), mkimage26.PRUNED_APPS)
+            apps = mkimage26.pruned_apps(False)
+        for app in ('Bridge', 'Maps', 'Setup', 'Health', 'FindMy'):
+            self.assertTrue(mkimage26.pruned(f'Applications/{app}.app/Info.plist', apps), app)
+        for rel in ('Applications/MapsLike.app/x', 'Applications/Maps.tmp/x',
+                    'Applications/Preferences.app/Maps.app/x', 'usr/lib/dyld'):
+            self.assertFalse(mkimage26.pruned(rel, apps), rel)
 
 
 class Loctable(unittest.TestCase):

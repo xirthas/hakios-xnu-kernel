@@ -11,7 +11,8 @@ usage: [IOS=DIR] [WALLPAPER=COLOUR] [METAL=1] mkimage26.py [--min | --prune] [--
   (default) the files select-system.py chooses (the rules of 16.5's image), applied to iOS 26/27
   --prune the same, smaller for 6 GB of RAM (Documentation/ram-budget.md, scenario B): .loctable string
           tables cut to English and Base, the heavy apps nothing at boot needs and the poster apps
-          left out, and Fonts/AppFonts
+          left out, and Fonts/AppFonts. PRUNE_4G=1 also drops user apps and Setup for a single
+          fastboot download (ignored with --metal)
   --metal with the system's Metal libraries (.metallib), which select-system.py leaves out, for a boot
           with metal=1: CoreAnimation, Core Image and Metal Performance Shaders read their shaders from
           them (the machine-learning ones excepted: METAL_LEFT_OUT). About 0.3 GB more: an image for the
@@ -74,14 +75,14 @@ MIN_FILES = ['usr/lib/dyld', 'sbin/launchd', 'bin/ps', 'bin/df', 'usr/bin/uname'
              'System/Library/CoreServices/SystemVersion.plist']
 
 
-# Only the apps that cannot work here or must not run are left out; the --metal image goes to the flash, which
-# has no 4 GiB download limit, so the user apps that merely take space (Maps, Music, Books, Podcasts, News,
-# AppleTV, Freeform, Journal, Fitness, Games) are KEPT and registered (uicache -a at boot, root26-ios.sh).
-# Still pruned: Bridge (Apple Watch companion), SOSBuddy and Diagnostics (no cellular/field diagnostics),
-# SequoiaTranslator (Translate), ContinuityCaptureShieldUI. Setup (the setup assistant, "Hello") is kept since Metal
-# draws it: SpringBoard shows it with boot-arg setup=1 on a new data volume (userland/src/inject26.c).
+# Ordinary --prune keeps the user apps and Setup (the "Hello" assistant used with setup=1).
+# Leave out the Watch companion, cellular and field diagnostics, Translate and the capture shield.
 PRUNED_APPS = ('Bridge', 'SOSBuddy', 'Diagnostics', 'DiagnosticsService', 'SequoiaTranslator',
                'ContinuityCaptureShieldUI')
+# Darwin 27 can still exceed fastboot's 32-bit download length. Trade these bundles for space
+# only on request. The --metal image goes to flash and can keep the setup assistant.
+PRUNED_APPS_4G = ('Podcasts', 'Maps', 'Freeform', 'Music', 'Books', 'Journal', 'Fitness',
+                  'Games', 'AppleTV', 'News', 'Setup', 'Health', 'FindMy')
 # What cannot work on this phone and is big (Darwin 27's image is 4.59 GB with the rules above, over the
 # 4 GiB - 1 that fastboot can send in one download): the RAW camera's neural networks, Metal portrait
 # filters, the A13 camera ISP's firmware, DriverKit
@@ -157,10 +158,16 @@ def flash_resource(sel, rel):
         not rel.lower().endswith(FLASH_LEFT_OUT_EXT)
 
 
-def pruned(rel):
+def pruned_apps(metal):
+    if not metal and os.environ.get('PRUNE_4G') == '1':
+        return PRUNED_APPS + PRUNED_APPS_4G
+    return PRUNED_APPS
+
+
+def pruned(rel, apps=PRUNED_APPS):
     if rel.startswith('Applications/'):
-        app = rel.split('/')[1]
-        return app.endswith('PosterApp.app') or app[:-len('.app')] in PRUNED_APPS
+        app = rel.split('/', 2)[1]
+        return app.endswith('PosterApp.app') or (app.endswith('.app') and app[:-4] in apps)
     if rel.startswith(PRUNED_PATHS):
         return True
     if rel.startswith(PRUNED_METALLIB_DIRS) and rel.endswith('.metallib'):
@@ -578,7 +585,8 @@ def main():
         os.symlink(IMAGE_ROOT, os.path.join(WORK, stage0_root()))
     chosen = list(dict(selection(minimal)).items())      # (one source for each path: the last)
     if PRUNE:
-        chosen = [(rel, src) for rel, src in chosen if not pruned(rel)]
+        apps = pruned_apps(METAL)
+        chosen = [(rel, src) for rel, src in chosen if not pruned(rel, apps)]
     with ThreadPoolExecutor(os.cpu_count()) as pool:
         stripped = sum(pool.map(place, chosen))
     lprojs = english_lprojs()
