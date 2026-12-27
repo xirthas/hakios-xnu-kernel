@@ -301,8 +301,9 @@ static uint32_t gPanelHz;
 static inline uint32_t
 refreshHz(void)
 {
-	if (gPanelHz) {
-		return gPanelHz;
+	uint32_t hz = __atomic_load_n(&gPanelHz, __ATOMIC_RELAXED);
+	if (hz) {
+		return hz;
 	}
 	return gRefreshHz >= 1 && gRefreshHz <= 240 ? gRefreshHz : kFBRefreshHz;
 }
@@ -331,6 +332,7 @@ recStep(void)
  * line takes `line_ticks` to read out. It is kept up to date from the counters (scanObserve()).
  */
 extern "C" uint32_t hakios_panel_hz(void);
+extern "C" void hakios_panel_set_notify(void (*notify)(bool, uint32_t));
 extern "C" bool hakios_display_scan_start(void);
 extern "C" bool hakios_display_scan(uint32_t * frame, uint32_t * line);
 extern "C" bool hakios_display_scan_video(void);
@@ -349,6 +351,7 @@ struct panel_scan {
 	uint32_t        ref_frame;
 };
 static struct panel_scan gPanel;
+static IOLock * gScanLock;     /* serialize the VSync timer with runtime recalibration */
 #define SCAN_MARGIN_US  250             /* kept between a band's writing and the readout of it */
 
 static inline uint64_t
@@ -719,6 +722,34 @@ IOMobileFramebuffer::updateReport(IOReportChannelList * channels, IOReportUpdate
 	return ret;
 }
 
+static IOMobileFramebuffer * gPanelFramebuffer;
+
+/* A period estimate must not span two panel modes. Let rendering and
+ * the VSync timer use software pacing while DSI commands are in flight.
+ * fLock drains the current frame including its row helpers. */
+static void
+panelChanged(bool changing, uint32_t hz)
+{
+	IOMobileFramebuffer * fb = gPanelFramebuffer;
+	IOLockLock(fb->fLock);
+	IOLockLock(gScanLock);
+	gPanel.ok = false;
+	fb->fScanLastTarget = fb->fScanTarget = 0;
+	fb->fScanCleanFrames = 0;
+	fb->fBeat = 0;
+	if (!changing) {
+		__atomic_store_n(&gPanelHz, hz, __ATOMIC_RELAXED);
+		if (hz) {
+			fb->scanCalibrate();
+		}
+	}
+	IOLockUnlock(gScanLock);
+	IOLockUnlock(fb->fLock);
+	if (!changing) {
+		fb->publishModes();
+	}
+}
+
 static IOMobileFramebuffer * gLightFramebuffer;      /* (backend soft) whom a new light is shown by */
 
 static void
@@ -1029,6 +1060,10 @@ IOMobileFramebuffer::start(IOService * provider)
 	/* for who draws with the GPU (userland/src/eagl.c): a frame need not be waited for before it is handed over */
 	setProperty("HakiosWaitsForGPU", kOSBooleanTrue);
 	publishModes();
+	if (gPanelHz && (gScanLock = IOLockAlloc()) != NULL) {
+		gPanelFramebuffer = this;
+		hakios_panel_set_notify(panelChanged);
+	}
 	setName("disp0");
 	startReporting();
 	registerService();
@@ -2442,6 +2477,8 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		}
 	}
 	fStatWaiting += mach_absolute_time() - began;
+	/* Keep the scan target and every row drawn for it in the same mode. */
+	IOLockLock(fLock);
 	began = ready = mach_absolute_time();
 	if (gOnTheBeat) {
 		uint64_t period, aim, next;
@@ -2499,7 +2536,6 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			fScanTarget = fScanLastTarget = target;
 		}
 	}
-	IOLockLock(fLock);
 	if (gFps && (fSecStart == 0 || began - fSecStart >= usToAbs(1000000))) {
 		/* a second over: said when anything moved in it (a still screen draws nothing, which is no frame rate) */
 		if (fSecMovingFrames >= 2) {
@@ -2995,8 +3031,10 @@ IOMobileFramebufferUserClient::armVSync(void)
 {
 	uint64_t period, now = mach_absolute_time();
 
-	/* one refresh after the last, not after whenever we got round to this: the rate does not drift */
-	if (gPanel.ok) {
+	/* Schedule one refresh after the last so the rate does not drift.
+	 * Do not block a timer call behind the calibration loop. */
+	bool held = !gScanLock || IOLockTryLock(gScanLock);
+	if (held && gPanel.ok) {
 		/*
 		 * The panel's own refresh: the next of its readouts to begin, at least half a refresh after
 		 * the one told last (none twice, and none left out for a timer that ran late)
@@ -3010,9 +3048,15 @@ IOMobileFramebufferUserClient::armVSync(void)
 				next += period;
 			}
 			fVSyncTime = next;
+			if (gScanLock) {
+				IOLockUnlock(gScanLock);
+			}
 			thread_call_enter_delayed(fVSyncCall, fVSyncTime);
 			return;
 		}
+	}
+	if (held && gScanLock) {
+		IOLockUnlock(gScanLock);
 	}
 	nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz(), &period);
 	fVSyncTime += period;

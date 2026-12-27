@@ -58,6 +58,7 @@ values, and the slider follows the light when brightness is automatic.
 | `auto` | any user, rw | Automatic brightness |
 | `power` | any user, rw | Display: 1 on, 0 off (panel dark), 2 dimmed (at most level 150). `inject_backlight.c` sets it from Darwin's display modes |
 | `lux` | any user, rw | Ambient light in thousandths of a lux. Writing it feeds the "virtual" sensor |
+| `panel_hz` | read, root write | Last verified nominal panel rate. Zero means no verified mode. |
 | `shown` | ro | Level on the panel now (it ramps towards the target) |
 | `raw` | ro | Last value sent to the panel (`dcs`) |
 | `offset` | ro | User's shift of the automatic curve |
@@ -127,6 +128,22 @@ TE at entry. During a transition to the slower mode, submit on every second TE
 for six target periods, then resume one transfer per TE before measuring.
 Omit this property to leave the auto-refresh register alone.
 
+### Changing the rate at runtime
+
+Boot with `fb_scan=1 backlight=2 panel_hz=N` for a listed rate. After startup,
+read `sysctl hw.backlight.panel_hz`. As root, use `sysctl hw.backlight.panel_hz=M`
+for another listed rate. This is a synchronous request. The driver serializes
+the timing commands with brightness writes, measures the new cadence and
+recalibrates the framebuffer before returning. During the transition VSync
+uses software timing. Repeating the current rate sends no commands.
+
+Writes fail with `ENOTSUP` without a verified mode and framebuffer, `EINVAL`
+for an unlisted rate, or `EBUSY` when dark or the DCS backend has stopped.
+`EIO` means the display was not ready or the requested rate could not be
+confirmed. After a failed transition read the value again. A successful
+rollback reports the previous rate. An unconfirmed rollback reports zero
+and disables further requests. The original loader timing is tracked separately.
+
 ### The DCS path, step by step
 
 This mirrors Linux's SDE driver in its secure-session mode, which cannot use memory:
@@ -149,6 +166,7 @@ When the kernel returns to the loader, the panel goes back to the profile's init
   - a command-mode and a video-mode panel, on two of the tests' stand-in phones (`workbench/devices/`)
   - `backlight=1` reads only
   - off by default
+  - runtime switches, clock and power checks, rollback and restoration of the loader timing
   - an unpowered display block
   - a controller that never reports done
   - the `soft` backend on an unknown board

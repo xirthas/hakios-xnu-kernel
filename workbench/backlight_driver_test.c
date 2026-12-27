@@ -335,6 +335,63 @@ panel_missed_te(void)
 	CHECK(!panel_matches(period, 50), "different rate still rejected");
 }
 
+static unsigned notifications, notified_hz;
+
+static void
+panel_notify_test(bool changing, uint32_t hz)
+{
+	CHECK(changing == (notifications % 2 == 0), "unpaired change");
+	notifications++;
+	notified_hz = hz;
+}
+
+static void
+panel_live(void)
+{
+	phone("phone-cmd", false);
+	boot_args = "backlight=2 fb_scan=1 panel_hz=100";
+	CHECK(hakios_panel_hz() == 100 && !requests, "start at firmware rate");
+	CHECK(try_as_root("panel_hz", 50) == ENOTSUP, "no framebuffer");
+	hakios_panel_set_notify(panel_notify_test);
+	CHECK(try_as_root("panel_hz", 75) == EINVAL && !requests, "unlisted rate");
+	CHECK(!try_as_root("panel_hz", 100) && !requests && !notifications, "already there");
+	set("power", 0);
+	CHECK(try_as_root("panel_hz", 50) == EBUSY && !requests, "panel dark");
+	set("power", 1);
+	uint32_t clocks = c.gcc_disp_ahb;
+	c.gcc_disp_ahb = 0;
+	CHECK(try_as_root("panel_hz", 50) == EIO && !c.gcc_disp_ahb && !notifications, "bus clock off");
+	c.gcc_disp_ahb = clocks;
+	c.gdsc = 0;
+	CHECK(try_as_root("panel_hz", 50) == EIO && !notifications, "display domain off");
+	c.gdsc = 0x80000000;
+	interval = 2;
+	CHECK(try_as_root("panel_hz", 50) == EIO && !requests, "unexpected SDE interval");
+	interval = 1;
+	for (unsigned i = 1; i <= 4; i++) {
+		unsigned hz = i % 2 ? 50 : 100;
+		CHECK(!try_as_root("panel_hz", hz) && get("panel_hz") == hz && scan_hz == hz, "switch %u", i);
+		CHECK(notifications == 2 * i && notified_hz == hz && interval == 1, "framebuffer %u", i);
+	}
+	hakios_backlight_quiesce();
+	CHECK(requests == 4 && !m.errors, "no redundant restore");
+}
+
+static void
+panel_live_rollback(void)
+{
+	phone("phone-cmd", false);
+	boot_args = "backlight=2 fb_scan=1 panel_hz=50";
+	CHECK(hakios_panel_hz() == 50, "start slower");
+	hakios_panel_set_notify(panel_notify_test);
+	ignore_mode = true;
+	CHECK(try_as_root("panel_hz", 100) == EIO, "ignored request must fail");
+	CHECK(notifications == 2 && notified_hz == 50 && get("panel_hz") == 50, "rollback published");
+	ignore_mode = false;
+	hakios_backlight_quiesce();
+	CHECK(requests == 4 && scan_hz == 100 && !m.errors, "loader still gets original rate");
+}
+
 static void
 panel_modes(void)
 {
@@ -1024,7 +1081,7 @@ int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
-		{ "panel_missed_te", panel_missed_te },
+		{ "panel_missed_te", panel_missed_te }, { "panel_live", panel_live }, { "panel_live_rollback", panel_live_rollback },
 		{ "panel_unknown_source", panel_unknown_source }, { "panel_bad_interval", panel_bad_interval },
 		{ "panel_modes", panel_modes }, { "panel_rollback", panel_rollback }, { "panel_read_only", panel_read_only },
 		{ "command_panel", command_panel }, { "setup_put_back", setup_put_back }, { "controller_not_usable", controller_not_usable },

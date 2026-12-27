@@ -16,6 +16,7 @@
  *              (QEMU, tests, or user space with a sensor of its own); read: the light in use
  *   cap        the most it may show while the phone is hot (bsd/dev/board/thermal.c), 1000 otherwise
  *   shown      what is on the panel now, 0 to 1000 (it moves towards the level, see bl_step())
+ *   panel_hz   confirmed nominal rate, or 0 without a verified boot timing. Root can request a board mode
  *   raw        the last number the panel was given (backend dcs)
  *   offset     the user's move of the automatic curve
  *   backend    "dcs", "soft" or "none"; als: where the light readings come from
@@ -66,6 +67,7 @@
 #include <mach/mach_types.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
+#include <sys/errno.h>
 #include <sys/sysctl.h>
 #include <sys/systm.h>
 
@@ -108,6 +110,10 @@ static bool chosen;
 static LCK_GRP_DECLARE(bl_lock_group, "backlight");
 static LCK_MTX_DECLARE(bl_choose_lock, &bl_lock_group);
 
+/* The brightness thread and root's mode requests share one command FIFO.
+ * Quiesce runs with the other CPUs stopped and must never wait for this lock. */
+static LCK_MTX_DECLARE(bl_dcs_lock, &bl_lock_group);
+static void (*panel_notify)(bool changing, uint32_t hz);
 static uint32_t panel_rate;
 static uint32_t panel_select(const struct hakios_board *board, uint32_t hz);
 
@@ -489,6 +495,15 @@ dcs_send(uint32_t raw)
 	return dcs_transfer(words, n, length, raw, false);
 }
 
+static bool
+dcs_brightness(uint32_t raw)
+{
+	lck_mtx_lock(&bl_dcs_lock);
+	bool sent = !broken && dcs_send(raw);
+	lck_mtx_unlock(&bl_dcs_lock);
+	return sent;
+}
+
 extern bool hakios_display_scan_start(void);
 extern bool hakios_display_interval(unsigned frames);
 extern bool hakios_display_scan(uint32_t *frame, uint32_t *line);
@@ -604,16 +619,45 @@ panel_write(const struct hakios_panel_mode *target)
 	return panel_matches(period, target->hz) && (!te_io || panel_matches(te, target->hz));
 }
 
+static const struct hakios_panel_mode *
+panel_mode(const struct hakios_board *board, uint32_t hz)
+{
+	for (unsigned i = 0; i < board->backlight.mode_count; i++) {
+		if (board->backlight.modes[i].hz == hz) {
+			return &board->backlight.modes[i];
+		}
+	}
+	return NULL;
+}
+
+/* Roll back to the last confirmed mode on failure. Across any number of
+ * successful changes the loader must still get the original firmware mode. */
+static uint32_t
+panel_switch(const struct hakios_panel_mode *original, const struct hakios_panel_mode *target)
+{
+	const struct hakios_panel_mode *restore = panel_restore;
+
+	panel_restore = restore ? restore : original;
+	if (panel_write(target)) {
+		if (target == panel_restore) {
+			panel_restore = NULL;
+		}
+		return target->hz;
+	}
+	say("panel: switch not confirmed, restoring %u Hz\n", original->hz);
+	if ((!target->interval || hakios_display_interval(1)) && panel_write(original)) {
+		panel_restore = restore;
+		return original->hz;
+	}
+	say("panel: restore not confirmed\n");
+	return 0;
+}
+
 static uint32_t
 panel_select(const struct hakios_board *board, uint32_t hz)
 {
-	const struct hakios_panel_mode *target = NULL, *original = NULL;
+	const struct hakios_panel_mode *target = panel_mode(board, hz), *original = NULL;
 
-	for (unsigned i = 0; i < board->backlight.mode_count; i++) {
-		if (board->backlight.modes[i].hz == hz) {
-			target = &board->backlight.modes[i];
-		}
-	}
 	if (!target || !hakios_display_scan_start() || hakios_display_scan_video() || !dcs_start() || profile.video_mode) {
 		say("panel: %u Hz unavailable, leaving firmware timing\n", hz);
 		return 0;
@@ -648,18 +692,16 @@ panel_select(const struct hakios_board *board, uint32_t hz)
 		say("panel: expected firmware auto-refresh on every TE, no switch\n");
 		return original->hz;
 	}
-	/* Arm rollback before the first packet, including a partial sequence. */
-	panel_restore = original;
-	if (panel_write(target)) {
-		return hz;
-	}
-	say("panel: switch not confirmed, restoring %u Hz\n", original->hz);
-	if ((!target->interval || hakios_display_interval(1)) && panel_write(original)) {
-		panel_restore = NULL;
-		return original->hz;
-	}
-	say("panel: restore not confirmed\n");
-	return 0;
+	return panel_switch(original, target);
+}
+
+void hakios_panel_set_notify(void (*notify)(bool, uint32_t));
+void
+hakios_panel_set_notify(void (*notify)(bool, uint32_t))
+{
+	lck_mtx_lock(&bl_dcs_lock);
+	panel_notify = notify;
+	lck_mtx_unlock(&bl_dcs_lock);
 }
 
 uint32_t hakios_panel_hz(void);
@@ -684,7 +726,7 @@ apply(uint32_t level)
 		if (raw == shown_raw) {
 			break;
 		}
-		if (broken || !dcs_send(raw)) {
+		if (!dcs_brightness(raw)) {
 			return false;
 		}
 		shown_raw = raw;
@@ -721,7 +763,7 @@ apply_dark(void)
 		if (shown_raw == 0) {
 			break;
 		}
-		if (broken || !dcs_send(0)) {
+		if (!dcs_brightness(0)) {
 			return false;
 		}
 		shown_raw = 0;
@@ -868,6 +910,52 @@ hakios_als_report(uint32_t millilux, const char *source)
 /* ---- sysctl hw.backlight ------------------------------------------------------------------------ */
 
 SYSCTL_NODE(_hw, OID_AUTO, backlight, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "the panel's light");
+
+/* Only a verified panel_hz boot enables writes. Keep copyin/out outside
+ * the DSI lock, then recheck the current mode under it. */
+static int
+sysctl_panel_hz SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	int changed = 0;
+	lck_mtx_lock(&bl_dcs_lock);
+	uint32_t hz = panel_rate;
+	lck_mtx_unlock(&bl_dcs_lock);
+	int error = sysctl_io_number(req, hz, sizeof(hz), &hz, &changed);
+
+	if (error || !changed) {
+		return error;
+	}
+	lck_mtx_lock(&bl_dcs_lock);
+	const struct hakios_board *board = hakios_board();
+	const struct hakios_panel_mode *target = board ? panel_mode(board, hz) : NULL;
+	if (!panel_rate || !panel_notify || profile.backend != BL_DCS || mode != 2) {
+		error = ENOTSUP;
+	} else if (!target) {
+		error = EINVAL;
+	} else if (!power || broken) {
+		error = EBUSY;
+	} else if (hz != panel_rate) {
+		const struct hakios_panel_mode *current = panel_mode(board, panel_rate);
+		/* The display may have lost its clocks since boot. Check the
+		 * whole chain before reading even the INTF interval register. */
+		if (!current || !dsi_reachable(false) || (target->interval && !hakios_display_interval(0))) {
+			error = EIO;
+		} else {
+			/* The scan model spans many frames. Drop its old reference
+			 * before the first command and rebuild even after rollback. */
+			panel_notify(true, panel_rate);
+			panel_rate = panel_switch(current, target);
+			panel_notify(false, panel_rate);
+			error = panel_rate == hz ? 0 : EIO;
+		}
+	}
+	lck_mtx_unlock(&bl_dcs_lock);
+	return error;
+}
+
+SYSCTL_PROC(_hw_backlight, OID_AUTO, panel_hz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_panel_hz, "IU", "confirmed command panel refresh rate in Hz (0 if unknown)");
 
 static int
 sysctl_level SYSCTL_HANDLER_ARGS
