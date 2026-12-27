@@ -116,13 +116,23 @@ def payload_entries(data):
 # ---- the boot image -------------------------------------------------------------------------------------------------
 
 def boot_image_parts(data):
-    """(header version, the kernel's bytes) of an Android boot image, version 0 to 2."""
-    if data[:8] != b'ANDROID!':
+    """(header version, the kernel's bytes) of an Android boot image, version 0, 1, 2 or 4."""
+    if len(data) < 44 or data[:8] != b'ANDROID!':
         die('not an Android boot image')
     kernel_size, = struct.unpack_from('<I', data, 8)
     page, version = struct.unpack_from('<II', data, 36)
-    if version not in (0, 1, 2) or page == 0:
-        die(f'a boot image of header version {version}, page {page}: only 0 to 2 are read here')
+    if version == 4:
+        # In v4 offset 36 is reserved. The kernel always starts on the second 4 KiB page.
+        page = 4096
+        if struct.unpack_from('<I', data, 20)[0] != 1584:
+            die('invalid v4 boot header size')
+        # Repacking would silently discard a signature we cannot regenerate.
+        if len(data) >= page and struct.unpack_from('<I', data, 1580)[0]:
+            die('signed v4 boot images are not supported')
+    elif version not in (0, 1, 2) or page == 0:
+        die(f'a boot image of header version {version}, page {page}: only 0, 1, 2 and 4 are read here')
+    if page + kernel_size > len(data):
+        die('truncated boot image kernel')
     return version, data[page:page + kernel_size]
 
 

@@ -22,7 +22,6 @@ DIR is firmware/NAME/uefi/ at the top of the repository unless --uefi says other
 """
 import argparse
 import gzip
-import hashlib
 import os
 import struct
 import sys
@@ -30,15 +29,12 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[3]         # (the repository: this is arch/arm64/boot)
 sys.path.insert(0, str(REPO / 'tools'))
+sys.path.insert(0, str(REPO / "boot/opencore/Library"))
+import OcBootImageLib  # noqa: E402
 import boards  # noqa: E402  (arch/arm64/boot/dts/NAME/board.dts)
 
 PAYLOAD_MAGIC = b'XNUP'
 PAYLOAD_MAX = 0x04000000         # what the payload reservation of the UEFI's memory map holds (loader.c PAYLOAD_MAX_SIZE)
-# Android's boot image, version 0 to 2 (system/tools/mkbootimg): the addresses mkbootimg gives by default.
-# The bootloaders that start these UEFIs take the kernel from its place in the file and ignore them.
-BASE, KERNEL_OFFSET, RAMDISK_OFFSET, TAGS_OFFSET, DTB_OFFSET = 0x10000000, 0x00008000, 0x01000000, 0x00000100, 0x01f00000
-PAGE = 2048
-RAMDISK = b'dummy'               # a bootloader may refuse an image without one; the UEFI never reads it
 UEFI_FILES = ('SILICIUM_UEFI.fd', 'BootShim.bin', 'device-tree.dtb')
 
 
@@ -56,29 +52,12 @@ def uefi_board(name):
 
 
 def boot_image(kernel, header_version):
-    """An Android boot image, version 0, 1 or 2, of a kernel and the placeholder ramdisk."""
-    if header_version not in (0, 1, 2):
-        raise SystemExit(f'mkboot.py: boot image header version {header_version}: only 0, 1 and 2 are made here')
-    sha = hashlib.sha1()
-    for part in (kernel, RAMDISK, b''):                   # kernel, ramdisk, second stage
-        sha.update(part)
-        sha.update(struct.pack('<I', len(part)))
-    if header_version >= 1:
-        sha.update(struct.pack('<I', 0))                  # recovery DTBO
-    if header_version >= 2:
-        sha.update(struct.pack('<I', 0))                  # DTB
-    header = struct.pack('<8s10I16s512s32s1024s', b'ANDROID!', len(kernel), BASE + KERNEL_OFFSET,
-                         len(RAMDISK), BASE + RAMDISK_OFFSET, 0, 0, BASE + TAGS_OFFSET,
-                         PAGE, header_version, 0, b'', b'', sha.digest(), b'')
-    if header_version >= 1:
-        size = len(header) + 16 + (12 if header_version >= 2 else 0)
-        header += struct.pack('<IQI', 0, 0, size)
-    if header_version >= 2:
-        header += struct.pack('<IQ', 0, BASE + DTB_OFFSET)
-
-    def page(data):
-        return data + b'\0' * (-len(data) % PAGE)
-    return page(header) + page(kernel) + page(RAMDISK)
+    """Use the same Android header writer as OpenDuet, without its command line."""
+    if header_version not in (0, 1, 2, 4):
+        raise SystemExit(f'mkboot.py: boot image header version {header_version}: only 0, 1, 2 and 4 are made here')
+    # The firmware's DTB is already appended to the gzip stream, even on v4
+    # where there is no separate DTB field in the Android header.
+    return OcBootImageLib.android_image(kernel, header_version, cmdline='')
 
 
 def pack(shim, image, dtb, payload, uefi):

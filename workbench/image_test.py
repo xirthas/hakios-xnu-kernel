@@ -92,6 +92,27 @@ class Sandbox(unittest.TestCase):
 
 
 class Payload(unittest.TestCase):
+    def test_v4_repack_preserves_the_firmware_and_appended_tree(self):
+        import mkboot
+        def container(data):
+            return b'XNUP' + struct.pack('<I', len(data)) + data
+        original = mkboot.pack(SHIM, UEFI_IMAGE, DTB, container(b'first'),
+                               dict(fd_base=0x9FD00000, fd_size=len(UEFI_IMAGE), header_version=4))
+        payload = container(b'second')
+        boot = image.boot_image_with(original, payload)
+        version, kernel = image.boot_image_parts(boot)
+        self.assertEqual(version, 4)
+        self.assertEqual(struct.unpack_from('<8s9I', boot), (b'ANDROID!', len(kernel), 5, 0, 1584, 0, 0, 0, 0, 4))
+        self.assertEqual(boot[44:4096], bytes(4096 - 44))
+        self.assertEqual(boot[4096:4096 + len(kernel)], kernel)
+        self.assertEqual(boot[-4096:], b'dummy'.ljust(4096, b'\0'))
+        self.assertEqual(len(boot) % 4096, 0)
+        self.assertEqual(image.boot_image_payload(boot), (SHIM + UEFI_IMAGE, payload, DTB))
+        for bad in (boot[:43], boot[:4095], boot[:20] + bytes(4) + boot[24:],
+                    boot[:1580] + b'X' + boot[1581:]):
+            with self.assertRaises(SystemExit):
+                image.boot_image_parts(bad)
+
     def test_the_payload_is_the_one_mkpayload_writes(self):
         with tempfile.TemporaryDirectory() as work:
             Path(work, 'k').write_bytes(KERNEL)
