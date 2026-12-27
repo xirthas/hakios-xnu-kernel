@@ -152,6 +152,8 @@
 		cmd-db-size = <0x20000>;        // ... and size
 		rsc = <0x18220000>;             // the qcom,rpmh-rsc with qcom,drv-id = <2> (apps_rsc): its reg "drv-2"
 		tcs-offset = <0xd00>;           // qcom,tcs-offset of that node
+		tcs-counts = <2 3 3 1 0>;       // optional ddr=1 slot dump, from qcom,tcs-config in hardware order
+		                                // active, sleep, wake, control, fast path (counts only, including zeros)
 	};
 
 	// The Adreno's blocks, for the feature "gpu-a660". From the SoC's -gpu.dtsi (qcom,kgsl-3d0 and qcom,gmu,

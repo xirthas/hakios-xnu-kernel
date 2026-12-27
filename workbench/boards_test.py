@@ -790,6 +790,16 @@ class Generate(Sandbox):
         self.assertIn('.rpmh = { .cmd_db = 0x80860000, .cmd_db_size = 0x20000, .rsc = 0x18220000, .tcs_offset = 0xd00 },',
                       boards.table_text(*boards.load()))
 
+        self.soc('tcs-offset = <0xd00>;', 'tcs-offset = <0xd00>;\n\t\ttcs-counts = <3 2 2 0 1>;')
+        self.assertEqual(self.problems(), '')
+        self.assertIn('.tcs_counts = { 3, 2, 2, 0, 1 }', boards.table_text(*boards.load()))
+        for invalid in ('0 2 2 1 1', '1 2 3', '32 1 0 0 0'):
+            self.soc('tcs-counts = <3 2 2 0 1>;', f'tcs-counts = <{invalid}>;')
+            self.assertIn('tcs-counts', self.problems())
+            self.soc(f'tcs-counts = <{invalid}>;', 'tcs-counts = <3 2 2 0 1>;')
+        self.soc('tcs-offset = <0xd00>;', 'tcs-offset = <0xff00>;')
+        self.assertIn('tcs-counts', self.problems())
+
     def test_the_partition_a_write_may_reach_is_the_boards(self):
         path = self.dir / 'devices/phone/board.dts'
         plain = path.read_text()

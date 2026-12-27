@@ -82,35 +82,47 @@ ddr_look(void)
 }
 
 /*
- * ... and what the boot loader's firmware left in the application processor's RPMh command slots
- * ("DRV 2"; Linux: rpmh-rsc.c): 2 active, 3 sleep, 3 wake slot sets and a control one, of 16 commands
- * each (sc7280's qcom,tcs-config): every command with an address, and which of them go to the BCMs
- * above -- the bandwidth it asked for, and that is in force whenever the processors are awake.
+ * The number and purpose of the sequencer's command sets vary by SoC. Only inspect the
+ * configured sets, using the same register layout as RPMh writes. Older board files omit
+ * the counts and retain the original SC7280 layout.
  */
 #define RSC_SIZE                0x10000UL       /* where it is: the SoC file's rpmh { } */
-#define RSC_TCS(n, reg)         (hakios_board()->rpmh.tcs_offset + 0x2a0 * (n) + (reg))
-#define RSC_TCS_COUNT           9
+#define RSC_TCS_STRIDE          0x2a0
 #define RSC_CMDS                16
 
 static void
 ddr_slots(void)
 {
+	static const uint8_t defaults[] = { 2, 3, 3, 1, 0 };
+	static const char *const names[] = { "active", "sleep", "wake", "control", "fast path" };
+	const uint8_t *counts = hakios_board()->rpmh.tcs_counts;
 	vm_offset_t rsc = ml_io_map(hakios_board()->rpmh.rsc, RSC_SIZE);
 
-	for (unsigned t = 0; t < RSC_TCS_COUNT; t++) {
-		uint32_t enabled = rd(rsc + RSC_TCS(t, 0x1c));
+	if (!rsc) {
+		tell("ddr: cannot map RPMh sequencer\n");
+		return;
+	}
+	struct hakios_rpmh_layout layout = RSC_MAJOR(rd(rsc + RSC_DRV_ID)) >= 3 ? RPMH_LAYOUT_V3 : RPMH_LAYOUT_V2;
+	if (!counts[0]) {
+		counts = defaults;
+	}
+	unsigned t = 0;
+	for (unsigned group = 0; group < sizeof(defaults); group++) {
+		for (unsigned n = 0; n < counts[group]; n++, t++) {
+			vm_offset_t base = rsc + hakios_board()->rpmh.tcs_offset + RSC_TCS_STRIDE * t;
+			uint32_t enabled = rd(base + layout.cmd_enable);
 
-		for (unsigned c = 0; c < RSC_CMDS; c++) {
-			uint32_t msgid = rd(rsc + RSC_TCS(t, 0x30 + 20 * c));
-			uint32_t address = rd(rsc + RSC_TCS(t, 0x34 + 20 * c));
-			uint32_t data = rd(rsc + RSC_TCS(t, 0x38 + 20 * c));
+			for (unsigned c = 0; c < RSC_CMDS; c++) {
+				vm_offset_t cmd = base + layout.msgid + layout.stride * c;
+				uint32_t msgid = rd(cmd), address = rd(cmd + 4), data = rd(cmd + 8);
 
-			if (address == 0 && data == 0) {
-				continue;
+				if (address == 0 && data == 0) {
+					continue;
+				}
+				tell("ddr: slot set %u (%s) command %u%s: message %#x, address %#x, data %#x%s\n", t,
+				    names[group], c, enabled & (1u << c) ? " (on)" : "",
+				    msgid, address, data, (address >> 16 & 0xf) == CMD_DB_BCM ? " <- a BCM" : "");
 			}
-			tell("ddr: slot set %u (%s) command %u%s: message %#x, address %#x, data %#x%s\n", t,
-			    t < 2 ? "active" : t < 5 ? "sleep" : t < 8 ? "wake" : "control", c, enabled & (1u << c) ? " (on)" : "",
-			    msgid, address, data, (address >> 16 & 0xf) == CMD_DB_BCM ? " <- a BCM" : "");
 		}
 	}
 }

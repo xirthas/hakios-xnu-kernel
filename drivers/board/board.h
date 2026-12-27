@@ -219,6 +219,7 @@ struct hakios_board {
 	struct {
 		uint32_t cmd_db, cmd_db_size;
 		uint32_t rsc, tcs_offset;       /* the application processor's "drv-2"; where its slot sets begin */
+		uint8_t tcs_counts[5];          /* active, sleep, wake, control, fast path. All zero uses the original layout. */
 	} rpmh;
 
 	/* the keys on the PMICs (board: buttons { }); a peripheral is slave << 8 | the high byte of its registers */

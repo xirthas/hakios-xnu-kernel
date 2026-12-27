@@ -376,6 +376,9 @@ Stated plainly, so nobody finds out the hard way:
 - **The memory bandwidth vote** (`ddr-rpmh`) has its addresses in the SoC file (`rpmh { }`), but expects
   what both phones have: the sequencer's first slot set is an active one, and the memory's bus clock
   managers are named MC0, SH0 and ACV. `ddr=1` only looks and prints what your SoC has.
+  Check the hardware order in the application RSC's `qcom,tcs-config`. If the set counts differ from
+  SC7280, give `tcs-counts` in `rpmh { }` (active, sleep, wake, control, fast path). Include zeros.
+  This changes only the diagnostic reads. The driver still sends requests through active set zero.
 - **Sound, microphones, camera and Wi-Fi** are drivers of particular parts: a WCD938x codec on
   SoundWire, a WCN6750 radio on the SoC's Wi-Fi DSP, four camera sensor chips (`chips[]` in
   `board/camera.c`) on an SM7325's camera blocks. They are the largest share of the work on a new

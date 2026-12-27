@@ -18,7 +18,23 @@
 extern char log_text[];
 
 static uint32_t sequencer_at;           /* the sequencer's own address: its version is read there (RSC_DRV_ID) */
-uint32_t hakios_test_rd(vm_offset_t address) { return sequencer_at != 0 && address == sequencer_at ? 0x00020000 : rsc_model_rd(address); }
+static bool custom_sets;
+static unsigned sets_read;
+uint32_t
+hakios_test_rd(vm_offset_t address)
+{
+	if (sequencer_at != 0 && address == sequencer_at) {
+		return custom_sets ? 0x00030000 : 0x00020000;
+	}
+	if (custom_sets && address >= rsc.base && address < rsc.base + 9 * 0x2a0) {
+		unsigned offset = (unsigned)(address - rsc.base);
+
+		sets_read |= 1u << (offset / 0x2a0);
+		/* A v3 sequencer with command 1 enabled in every set. */
+		return offset % 0x2a0 == 0x2c ? 2 : offset % 0x2a0 == 0x34 + 24 + 4 ? 0x50000 : 0;
+	}
+	return rsc_model_rd(address);
+}
 void hakios_test_wr(vm_offset_t address, uint32_t value) { rsc_model_wr(address, value); }
 
 /* ---- the kernel around the driver ---------------------------------------------------------------- */
@@ -229,6 +245,24 @@ look_only(void)
 	CHECK(rsc.elsewhere == 0 && canary_whole(), "nothing touched elsewhere");
 }
 
+static void
+custom_look(void)
+{
+	static struct hakios_board test;
+	const uint8_t counts[] = { 3, 1, 2, 0, 1 };
+
+	phone("phone-cmd", true);
+	test = *hakios_board();
+	memcpy(test.rpmh.tcs_counts, counts, sizeof(counts));
+	found = &test;
+	custom_sets = true;
+	boot_args = "ddr=1";
+	hakios_ddr_init(false);
+	CHECK(sets_read == 0x7f && rsc.elsewhere == 0 && !rsc.writes, "only seven sets read: %#x", sets_read);
+	CHECK(logged("slot set 2 (active) command 1 (on)") && logged("slot set 3 (sleep)") &&
+	    logged("slot set 5 (wake)") && logged("slot set 6 (fast path)"), "set roles: %s", log_text);
+}
+
 /* RPMh does not answer: said, the slots cleaned up, and nothing given back later that was never taken */
 static void
 no_answer(void)
@@ -341,7 +375,7 @@ main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "not_listed_not_asked", not_listed_not_asked }, { "the_most", the_most }, { "given_back", given_back }, { "other_votes", other_votes }, { "rest_too_much", rest_too_much }, { "too_much", too_much },
-		{ "not_asked", not_asked }, { "look_only", look_only }, { "no_answer", no_answer }, { "slots_busy", slots_busy },
+		{ "not_asked", not_asked }, { "look_only", look_only }, { "custom_look", custom_look }, { "no_answer", no_answer }, { "slots_busy", slots_busy },
 		{ "one_missing", one_missing }, { "no_database", no_database }, { "another_soc", another_soc }, { "not_listed", not_listed },
 	};
 
