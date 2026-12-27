@@ -512,6 +512,29 @@ small_cores_parked(void)
 	CHECK(all_writes() == 0 && epss.elsewhere == 0, "no clock touched: %u", all_writes());
 }
 
+/* Work can migrate to the small cluster immediately after it becomes recommended.
+ * A quiet big core alone must not trigger another park/unpark cycle under full load. */
+static void
+load_moves_to_small_cores(void)
+{
+	parking_phone("", 0x0f);
+	WAIT_FOR(recommended() == 0xf0, 1000);
+	big_cores_busy(95);
+	WAIT_FOR(recommended() == 0xff, 1000);
+	CHECK(recommended() == 0xff, "all recommended under load");
+	for (unsigned i = 0; i < 4; i++) {
+		fake_busy_pct[i] = 95;
+	}
+	big_cores_busy(10);
+	usleep(100000);
+	CHECK(recommended() == 0xff, "the work moved to the small cluster: %#x", recommended());
+	for (unsigned i = 0; i < 4; i++) {
+		fake_busy_pct[i] = 0;
+	}
+	WAIT_FOR(recommended() == 0xf0, 1000);
+	CHECK(recommended() == 0xf0, "parked after the workers stopped: %#x", recommended());
+}
+
 /* one big core idle is enough to keep them parked: it is the least busy that counts */
 static void
 small_cores_kept_parked(void)
@@ -552,6 +575,7 @@ main(int argc, char **argv)
 		{ "governor_goes_down_slowly", governor_goes_down_slowly }, { "governor_goes_up_at_once", governor_goes_up_at_once },
 		{ "governor_quiesced", governor_quiesced }, { "governor_leaves_a_shared_group", governor_leaves_a_shared_group },
 		{ "governor_not_with_thermal", governor_not_with_thermal }, { "small_cores_parked", small_cores_parked },
+		{ "load_moves_to_small_cores", load_moves_to_small_cores },
 		{ "small_cores_kept_parked", small_cores_kept_parked }, { "small_cores_not_parked", small_cores_not_parked },
 		{ "nothing_to_park", nothing_to_park },
 	};

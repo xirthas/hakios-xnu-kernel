@@ -650,13 +650,14 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 {
 	const ml_topology_info_t *topology = ml_get_topology_info();
 	uint64_t idle_before[MAX_CPUS] = { 0 }, then = mach_absolute_time(), said = then, ten;
-	uint32_t big = 0, all = 0, calm = 0;
+	uint32_t big = 0, all = 0, calm = 0, big_count = 0;
 	bool parked;
 
 	for (unsigned int i = 0; i < topology->num_cpus && i < MAX_CPUS && i < 32; i++) {
 		all |= 1u << i;
 		if (topology->cpus[i].l2_access_penalty == 0) {
 			big |= 1u << i;
+			big_count++;
 		}
 	}
 	const bool parking = park_wanted && big != all && big != 0;
@@ -674,7 +675,7 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 	}
 	for (;;) {
 		uint64_t now, least = 100;
-		uint32_t busy_of[32] = { 0 };
+		uint32_t busy_of[32] = { 0 }, total_busy = 0;
 
 		delay_for_interval(PARK_MS, NSEC_PER_MSEC);
 		now = mach_absolute_time();
@@ -687,6 +688,7 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 			busy = (now - then) > (idle - idle_before[i]) ? (now - then) - (idle - idle_before[i]) : 0;
 			idle_before[i] = idle;
 			busy_of[i] = (uint32_t)MIN(100, 100 * busy / (now - then));
+			total_busy += busy_of[i];
 			if ((big >> i) & 1) {
 				least = MIN(least, 100 * busy / (now - then));
 			}
@@ -704,7 +706,10 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 			calm = 0;
 			park_stat.unparked++;
 		} else if (!parked) {
-			calm = least < PARK_CALM ? calm + 1 : 0;
+			/* Recommending the small cores can move a full workload onto them.
+			 * Count that work too: parking would immediately saturate the big
+			 * cores again if the total still meets their unpark threshold. */
+			calm = least < PARK_CALM && total_busy < big_count * PARK_BUSY ? calm + 1 : 0;
 			if (calm >= PARK_CALM_TIMES) {
 				sched_perfcontrol_update_recommended_cores(big);
 				parked = true;
