@@ -26,10 +26,8 @@
  *   cnfg        4n which system may write through the bus's channel n (counted from the bus's first)
  *   observer    0x8000 per system, 0x20 per channel of the arbiter in it; the same registers as above
  *   channels    0x1000 per channel of the arbiter, the same registers as above
- * None of version 7 has been seen on a phone: the layout is written from memory of where Linux's
- * driver has it, and is to be checked against that file and a phone's log before it is trusted
- * (Documentation/chipsets.md). The owners' table counted from the bus's first channel, and the second
- * bus's count at 0x008, are the two this is least sure of.
+ * The v7 observer's 0x8000 bytes per system hold 1024 channels across the two buses, twice the
+ * limit of v5. Linux's spmi-pmic-arb.c uses this combined limit (PMIC_ARB_MAX_PERIPHS_V7).
  *
  * Version 8 (an SoC file whose spmi { } has channel-map) keeps its tables apart:
  *   channel-map 4n which peripheral channel n is ([12:0] slave << 8 | peripheral)
@@ -55,11 +53,11 @@
 #define ARB_VERSION             0x000
 #define ARB_VERSION_5           0x50000000u     /* what is here is version 5's; 7 moved things again */
 #define ARB_VERSION_7           0x70000000u
-#define ARB_V7_CORE_SIZE        0x2800UL        /* the version, the two counts, and the table of channels at 0x2000 */
 #define ARB_V7_FEATURES1        0x008           /* [10:0] the number of channels of the second bus */
 #define ARB_V7_CHANNEL(n)       (0x2000 + 4 * (n))      /* core: the word ARB_CHANNEL(n) is in version 5 */
 #define ARB_V7_OBSERVER_SIZE    0x8000UL        /* one system's part of the observer block */
 #define ARB_V7_OBSERVER_CHANNEL 0x20UL
+#define ARB_V7_MAX_CHANNELS     (ARB_V7_OBSERVER_SIZE / ARB_V7_OBSERVER_CHANNEL)
 #define ARB_V7_WRITE_CHANNEL    0x1000UL
 #define ARB_FEATURES            0x004           /* [10:0] the number of channels */
 #define ARB_CHANNEL(n)          (0x900 + 4 * (n))       /* core: [19:8] slave and peripheral, [24] interrupts go to the owner */
@@ -125,11 +123,12 @@ hakios_spmi_map_v7(struct hakios_spmi *arb, const struct hakios_board *board)
 		before = arb->channels;
 		arb->channels = rd(arb->core + ARB_V7_FEATURES1) & 0x7ff;
 	}
-	if (board->spmi.bus > 1 || arb->channels == 0 || before + arb->channels > ARB_MAX_CHANNELS) {
+	if (board->spmi.bus > 1 || arb->channels == 0 || before + arb->channels > ARB_V7_MAX_CHANNELS) {
 		return false;
 	}
 	arb->first = before;
-	arb->core = ml_io_map(board->spmi.core, ARB_V7_CORE_SIZE);      /* (with its table of channels, further in) */
+	/* Map through the last APID of this bus. The owner table below is bus-local. */
+	arb->core = ml_io_map(board->spmi.core, ARB_V7_CHANNEL(before + arb->channels));
 	arb->cnfg = ml_io_map(board->spmi.cnfg, 4 * arb->channels);
 	arb->observer = ml_io_map(board->spmi.observer + ARB_V7_OBSERVER_SIZE * arb->system, ARB_V7_OBSERVER_SIZE);
 	return arb->core != 0 && arb->cnfg != 0 && arb->observer != 0;

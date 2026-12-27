@@ -14,7 +14,15 @@
 static uint32_t rd(vm_offset_t address) { return spmi_model_rd(address); }
 static void wr(vm_offset_t address, uint32_t value) { spmi_model_wr(address, value); }
 static unsigned maps;
-vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t size __unused) { maps++; return phys; }
+static vm_size_t core_size;
+vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t size)
+{
+	maps++;
+	if (phys == spmi.core) {
+		core_size = size;
+	}
+	return phys;
+}
 
 #pragma GCC diagnostic ignored "-Wformat"
 #define KERNEL 1
@@ -214,6 +222,11 @@ v7_first_bus(void)
 	CHECK(hakios_spmi_write(hakios_spmi_map_write(&arb, 9), 0x46, 0x80) == NULL && spmi_get(&chip, 0x46) == 0x80, "written");
 	spmi.version = 0x70010000;
 	CHECK(hakios_spmi_map(&arb) && arb.channels == 40, "a later revision of 7 is taken too");
+	spmi.bus_channels[0] = 768;
+	CHECK(hakios_spmi_map(&arb) && arb.channels == 768 && core_size == 0x2c00, "map all 768 APIDs");
+	CHECK(hakios_spmi_find(&arb, chip.id, NULL) == 9, "search through the extended table");
+	spmi.bus_channels[0] = 1025;
+	CHECK(!hakios_spmi_map(&arb), "one bus exceeds the observer window");
 	CHECK(spmi.elsewhere == 0 && spmi.past_the_table == 0, "%u accesses where nothing of the arbiter is", spmi.elsewhere);
 }
 
@@ -226,10 +239,13 @@ v7_not_taken(void)
 	spmi.bus_channels[1] = 0;
 	CHECK(!hakios_spmi_map(&arb) && arb.version == 0x70000000, "a second bus without channels: not taken");
 	spmi.bus_channels[1] = 40;
-	spmi.bus_channels[0] = 473;
-	CHECK(!hakios_spmi_map(&arb), "473 + 40 channels, more than 512: not taken");
-	spmi.bus_channels[0] = 472;
-	CHECK(hakios_spmi_map(&arb) && arb.first == 472, "472 + 40: taken");
+	spmi.bus_channels[0] = 985;
+	CHECK(!hakios_spmi_map(&arb), "985 + 40 channels exceed the v7 observer window");
+	spmi.bus_channels[0] = 984;
+	CHECK(hakios_spmi_map(&arb) && arb.first == 984 && core_size == 0x3000, "984 + 40: taken");
+	CHECK(hakios_spmi_observer(&arb, 39) == spmi.observer + 0x7fe0, "APID 1023 ends at the EE boundary");
+	(void)hakios_spmi_channel_map(&arb, 39);
+	CHECK(spmi.elsewhere == 0 && spmi.past_the_table == 0, "last channel of the second bus is mapped");
 	spmi.bus_channels[0] = 24;
 	v7_board.spmi.bus = 2;
 	CHECK(!hakios_spmi_map(&arb), "a third bus: not taken");

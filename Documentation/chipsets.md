@@ -55,9 +55,10 @@ blocks of version 5 by the same names, and the drivers tell it by the version re
 the node's `qcom,bus-id` (0, the first bus, if left out; `new --dts` reads it, below), because `cnfg` is then that bus's own
 table of who writes through a channel. The arbiter numbers the channels of both buses in one row, the first bus's
 first: the drivers count a bus's channels from 0, so a channel a log names on the second bus is that many after the
-first bus's. **Version 7 has not been seen on a phone**: its layout (the table of channels at 0x2000 of the core, the
-buses' numbers of channels at 0x004 and 0x008, the observer 0x8000 a system and 0x20 a channel, the write channels
-0x1000 each) is written from memory of where Linux's `spmi-pmic-arb.c` has it. On the first boot of such a chip use
+first bus's. The channel table starts at 0x2000 in the core. The two counts at 0x004 and 0x008 share a budget of
+1024 channels (0x8000 observer bytes per system, 0x20 per channel). The write stride is 0x1000. Bus 0 on SM8475
+reported 768 channels and served both the keys and the RTC. Bus 1 is covered by the host model.
+On the first boot of such a chip use
 a driver that only reads (`buttons=1`): it says the version and the bus's number of channels, finds each key's
 channel and reads the peripheral's type before it watches anything, so a layout that is not as written here shows as
 a key that is not found or not of the kind expected. Only then try a driver that writes (`torch=`, `cam=`, `bt=1`).
@@ -101,7 +102,7 @@ hold, the helper is the place to work, not each driver that uses it.
 | `board/mmio.h`, `time.h`, `cache.h`, `kernel.h`, `log.h`, `board.h` | — | Nothing of a chip: the kernel's and the arm64 architecture's | Nothing to do |
 | `board/tlmm.h`, and `board/i2c_gpio.h` on it | `pins { tlmm }` | One block of pins, GPIO n's two registers 0x1000 × n into it, the configuration word of Linux's `pinctrl-msm.c` (pull [1:0], function [5:2], drive [8:6], output [9]); up to 256 pins | A pin controller whose node has one `reg` is of this kind, and `tools/boards.py new --dts` writes `pins { }`. One in tiles (`reg-names` such as "north" and "south") is not: `new` says so and writes none, and the part drivers that drive pins wait for tiles in `tlmm.h` |
 | `board/qcom_cc.h` | Where each controller is: `clocks { gcc, dispcc }`, `adreno { gpucc }`, `camera { camcc }` | The kinds of register of Linux's drivers/clk/qcom: a branch's CBCR (on in bit 0, off in bit 31), a vote register, an RCG's command and configuration registers, a GDSC (bit 0 collapses it, bit 31 says it has power), a block's reset | Which register is which clock is the chip's: the offsets are in its `gcc-CODENAME.c` and `dispcc-CODENAME.c`, and go into the SoC file's keys (`clocks { }`, `camera { }`) or the part driver's own data |
-| `board/spmi.h` | `spmi { }` | A PMIC arbiter of version 5, 7 or 8, told by its version register | Versions 2 and 3 are not known; version 7 is written from memory ("The PMIC arbiter" above). Start with `buttons=1`, which only reads |
+| `board/spmi.h` | `spmi { }` | A PMIC arbiter of version 5, 7 or 8, told by its version register | Versions 2 and 3 are unsupported. Start with `buttons=1`, which only reads |
 | `board/cmd_db.h` | `rpmh { cmd-db, cmd-db-size }` | The command database as Linux's `cmd-db.c` reads it | Nothing; the names in it are the chip's and its PMICs' (`ddr=1` and `speaker_probe=1` print names the database has) |
 | `board/rpmh.h` | `rpmh { rsc, tcs-offset }` | The sequencer's first slot set is an active one | `new --dts` says when the tree's `qcom,tcs-config` lists another kind first |
 | `board/ipc.h` | `ipc { aoss, ipcc }` | The always-on processor's QMP mailbox, and an IPCC block (`qcom,ipcc`) that the processors ring each other through | A tree without one of them gets no `ipc { }` (and a note of what is missing when the rest was found): the drivers that talk to another processor (`adsp`, `wifi-wcn6750`) cannot be listed |

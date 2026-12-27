@@ -147,7 +147,7 @@ spmi_model_has(uintptr_t address)
 {
 	uint32_t tables = spmi.channel_map ? 0x8000 : 0x1000;
 
-	return (spmi.core != 0 && address >= spmi.core && address < spmi.core + 0x2800) ||
+	return (spmi.core != 0 && address >= spmi.core && address < spmi.core + 0x3000) ||
 	       (spmi.cnfg != 0 && address >= spmi.cnfg && address < spmi.cnfg + tables) ||
 	       (spmi.channel_map != 0 && address >= spmi.channel_map && address < spmi.channel_map + tables) ||
 	       (spmi.observer != 0 && address >= spmi.observer && address < spmi.observer + 0x80 * SPMI_CHANNELS) ||
@@ -220,7 +220,7 @@ spmi_v7_rd(uintptr_t address)
 {
 	uint32_t first = spmi_v7_first(), own = spmi.bus_channels[spmi.bus & 1];
 
-	if (address >= spmi.core && address < spmi.core + 0x2800) {
+	if (address >= spmi.core && address < spmi.core + 0x3000) {
 		uint32_t reg = (uint32_t)(address - spmi.core), n = (reg - 0x2000) / 4;
 
 		if (reg == 0x000 || reg == 0x004 || reg == 0x008) {
@@ -230,7 +230,7 @@ spmi_v7_rd(uintptr_t address)
 			spmi.past_the_table += n < first || n >= first + own;
 			return n < SPMI_CHANNELS ? spmi.map[n] : 0;
 		}
-	} else if (address >= spmi.cnfg && address < spmi.cnfg + 0x800) {
+	} else if (address >= spmi.cnfg && address < spmi.cnfg + 0x1000) {
 		uint32_t n = (uint32_t)(address - spmi.cnfg) / 4;
 
 		spmi.past_the_table += n >= own;
