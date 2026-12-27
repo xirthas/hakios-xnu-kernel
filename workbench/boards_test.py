@@ -1412,6 +1412,25 @@ class Generate(Sandbox):
 
 
 class DeviceTree(Sandbox):
+    def test_epss_uses_frequency_windows_only(self):
+        # A vendor table can also contain one 32-bit performance lock register per domain.
+        soc, _, _ = devicetree.from_dts('''/ { soc { #address-cells = <1>; #size-cells = <1>;
+            cpufreq { compatible = "qcom,cpufreq-hw-epss";
+                reg = <0x10000 0x1000 0x13000 0x1000 0x5000 4 0x5004 4>;
+                reg-names = "freq-domain0", "freq-domain1", "pdmem-domain0", "pdmem-domain1";
+            };
+        }; };''')
+        self.assertEqual(soc['cpufreq'], {'epss': 0x10000, 'epss_domain_size': 0x1000, 'domains': [0x10000, 0x13000]})
+
+    def test_audio_pins_do_not_replace_the_soc_pins(self):
+        # Both controllers advertise gpio-controller, but only the first drives the phone's GPIOs.
+        soc, _, _ = devicetree.from_dts('''/ {
+            pinctrl@5000000 { compatible = "qcom,example-pinctrl"; reg = <0x5000000 0x1000000>; gpio-controller; };
+            lpi_pinctrl@3000000 { compatible = "qcom,lpi-pinctrl"; reg = <0x3000000 0>; gpio-controller; };
+        };''')
+        self.assertEqual(soc['pins']['tlmm'], 0x5100000)
+        self.assertEqual(soc['lpass']['lpi'], 0x3000000)
+
     def test_the_frequency_blocks_layout_is_read(self):
         def found(node):
             soc, _, _ = devicetree.from_dts('/ {\n' + node + '\n};\n')

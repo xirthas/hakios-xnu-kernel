@@ -111,6 +111,12 @@ def cpufreq_block(node, compatible):
         return value
     step = address + sizes
     blocks = [(number(reg[i * step:i * step + address]), number(reg[i * step + address:(i + 1) * step])) for i in range(count)]
+    # Some vendor trees include four-byte pdmem-domainN registers in the same list. They are
+    # not CPU groups and must not shrink the mapping of a freq-domainN window to four bytes.
+    if len(names) == count:
+        domains = [block for name, block in zip(names, blocks) if re.fullmatch(r'freq-domain[0-9]+', name)]
+        if domains:
+            blocks = domains
     bases, size = [base for base, _ in blocks], min(size for _, size in blocks)
     entry = {'epss': bases[0], 'epss_domain_size': size}
     if not any('epss' in c for c in compatible):
@@ -369,7 +375,9 @@ def from_dts(text, panel=None):
             soc.setdefault('clocks', {})['dispcc'] = unit_address(node)
         if any(re.fullmatch(r'qcom,.*-gcc(-.*)?|qcom,gcc-.*', c) for c in compatible) and unit_address(node):
             soc.setdefault('clocks', {})['gcc'] = unit_address(node)
-        if any(re.fullmatch(r'qcom,.*-pinctrl|qcom,.*-tlmm', c) for c in compatible) and 'gpio-controller' in node.props:
+        # LPASS has its own GPIO controller (lpass.lpi below). It must never supply the main TLMM base.
+        if 'gpio-controller' in node.props and 'qcom,lpi-pinctrl' not in compatible and any(
+                re.fullmatch(r'qcom,.*-pinctrl|qcom,.*-tlmm', c) for c in compatible):
             reg = cells(node.props.get('reg'))
             tiles = [name for name in strings(node.props.get('reg-names')) if name in ('north', 'south', 'east', 'west', 'center')]
             if tiles:
