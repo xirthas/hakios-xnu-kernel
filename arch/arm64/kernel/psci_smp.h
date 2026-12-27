@@ -15,6 +15,7 @@ __BEGIN_DECLS
 #define PSCI_SMP_CPU_RUNNING    3       /* it has joined the scheduler (psci_smp_cpu_running()) */
 #define PSCI_SMP_CPU_OFF        4       /* it has switched itself off, or is about to */
 
+extern int              hakios_bind_core(int cpu);
 extern void             psci_smp_init(void);
 extern kern_return_t    psci_smp_start_cpu(int cpu);
 extern void             psci_smp_cpu_reached(uint32_t stage);

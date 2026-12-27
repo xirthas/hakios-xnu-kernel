@@ -46,17 +46,20 @@ static int ml_get_max_cpu_number(void) { return CORES - 1; }
 static struct { int cpu_id; } boot_processor;
 #define master_processor                        (&boot_processor)
 
-/* (what psci_smp.c's slower cores need to compile: none of them is used here) */
+/* The scheduler operations used by dedicated per-core workers. */
 typedef struct { uint32_t cpu_id, phys_id, l2_access_penalty; } test_topology_cpu_t;
 typedef struct { unsigned int num_cpus; test_topology_cpu_t cpus[MAX_CPUS]; } test_topology_info_t;
 static test_topology_info_t test_topology;
 #define ml_topology_info_t                      test_topology_info_t
 #define ml_get_topology_info()                  (&test_topology)
-typedef struct { int state; } *processor_t;
+typedef struct test_proc { int state; } *processor_t;
 #define PROCESSOR_NULL                          ((processor_t)0)
 #define PROCESSOR_IDLE                          4
 static processor_t processor_array[MAX_CPUS];
-static void thread_bind(processor_t processor) { (void)processor; }
+static processor_t bound;
+static unsigned migrations;
+static void thread_bind(processor_t processor) { bound = processor; }
+#define thread_block(continuation) ((void)migrations++)
 
 /* the processor's registers and instructions: none of them does anything here */
 #define __builtin_arm_wsr(name, value)          ((void)(name), (void)(value))
@@ -393,10 +396,27 @@ ending_core_takes_device_interrupts(void)
 	CHECK(cpu_data[1].cpu_sleep_token == 0, "no sleep said: 0x%x", cpu_data[1].cpu_sleep_token);
 }
 
+static void
+bind_worker(void)
+{
+	static struct test_proc p = { PROCESSOR_IDLE - 1 };
+
+	processor_array[2] = &p;
+	CHECK(hakios_bind_core(-1) < 0 && hakios_bind_core(MAX_CPUS) < 0 && hakios_bind_core(0) < 0 &&
+	    hakios_bind_core(2) < 0 && !bound && !migrations, "invalid, absent and offline CPUs left alone");
+	p.state = PROCESSOR_IDLE;
+	CHECK(hakios_bind_core(2) == 2 && bound == &p && migrations == 1, "worker bound before the test");
+	test_topology.num_cpus = 2;
+	test_topology.cpus[1].cpu_id = 2;
+	test_topology.cpus[1].l2_access_penalty = 1;
+	CHECK(hakios_bind_slow_core(0) == 2 && migrations == 2, "framebuffer uses the logical CPU");
+}
+
 int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
+		{ "bind_worker", bind_worker },
 		{ "refused_start_not_counted", refused_start_not_counted },
 		{ "new_core_ends_system_at_once", new_core_ends_system_at_once },
 		{ "late_fault_of_another_core", late_fault_of_another_core },

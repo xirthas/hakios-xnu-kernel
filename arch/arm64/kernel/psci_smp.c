@@ -694,6 +694,21 @@ hakios_slow_cores(void)
 	return count;
 }
 
+/* Shared by framebuffer workers and the one-shot memory benchmark. The caller
+ * is a dedicated kernel thread, so binding lasts for that worker's lifetime. */
+int
+hakios_bind_core(int cpu)
+{
+	processor_t processor = cpu >= 0 && cpu < MAX_CPUS ? processor_array[cpu] : PROCESSOR_NULL;
+
+	if (processor == PROCESSOR_NULL || processor->state < PROCESSOR_IDLE) {
+		return -1;
+	}
+	thread_bind(processor);
+	thread_block(THREAD_CONTINUE_NULL);
+	return cpu;
+}
+
 int
 hakios_bind_slow_core(unsigned n)
 {
@@ -702,18 +717,11 @@ hakios_bind_slow_core(unsigned n)
 
 	for (unsigned i = 0; i < topology->num_cpus; i++) {
 		int cpu = (int)topology->cpus[i].cpu_id;
-		processor_t processor;
 
 		if (topology->cpus[i].l2_access_penalty == 0 || seen++ != n) {
 			continue;
 		}
-		processor = cpu >= 0 && cpu < MAX_CPUS ? processor_array[cpu] : PROCESSOR_NULL;
-		if (processor == PROCESSOR_NULL || processor->state < PROCESSOR_IDLE) {
-			return -1;
-		}
-		thread_bind(processor);
-		thread_block(THREAD_CONTINUE_NULL);     /* (onto it) */
-		return cpu;
+		return hakios_bind_core(cpu);
 	}
 	return -1;
 }

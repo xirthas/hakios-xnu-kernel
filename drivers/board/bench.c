@@ -3,6 +3,7 @@
  * its boot argument, described where it is read. Nothing here touches a device.
  */
 #include <kern/clock.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <os/atomic_private.h>
 #include <libkern/libkern.h>
@@ -17,6 +18,7 @@
 #include "log.h"
 
 extern void hakios_tl(const char *format, ...) __printflike(1, 2);
+extern int hakios_bind_core(int cpu);       /* osfmk/arm64/psci_smp.c */
 extern bool ml_cpu_idle_time(int cpu_id, uint64_t *idle);
 
 /* (the loader's log as well: the kernel's own log of a run keeps only its end) */
@@ -72,13 +74,13 @@ memory_bench(void)
 
 /*
  * Boot-arg membench=2: the same on every core of ours at once (a thread each, started together, 16 MB
- * at a time), 2 s after this starts, so that all the cores are up: the sum of what they get is what
- * the memory gives at the clock it has been left at.
+ * at a time), 2 s after this starts. The sum of worker rates is not a DRAM clock measurement.
+ * Also report wall time across all four rounds, including contention and scheduling delays.
  */
 #define BENCH_THREADS   8
 static struct {
-	volatile uint32_t ready, go, done;
-	uint64_t ns[BENCH_THREADS][3];
+	volatile uint32_t ready, done;
+	uint64_t ns[BENCH_THREADS][3], start[BENCH_THREADS], end[BENCH_THREADS];
 	uint32_t core[BENCH_THREADS];
 } bench;
 
@@ -87,10 +89,14 @@ bench_thread(void *arg, wait_result_t wr __unused)
 {
 	const vm_size_t size = 16u << 20;
 	uintptr_t index = (uintptr_t)arg;
+	/* On asymmetric systems the scheduler can put every worker on the same cluster.
+	 * Bind by logical CPU ID, never by MPIDR, and only for the duration of this test. */
+	unsigned cpu = ml_get_topology_info()->cpus[index].cpu_id;
 	vm_offset_t a = 0, b = 0;
 	volatile uint64_t sum = 0;
 
-	if (kmem_alloc(kernel_map, &a, size, KMA_KOBJECT | KMA_DATA, VM_KERN_MEMORY_DIAG) != KERN_SUCCESS ||
+	if (hakios_bind_core((int)cpu) < 0 ||
+	    kmem_alloc(kernel_map, &a, size, KMA_KOBJECT | KMA_DATA, VM_KERN_MEMORY_DIAG) != KERN_SUCCESS ||
 	    kmem_alloc(kernel_map, &b, size, KMA_KOBJECT | KMA_DATA, VM_KERN_MEMORY_DIAG) != KERN_SUCCESS) {
 		if (a != 0) {
 			kmem_free(kernel_map, a, size);
@@ -101,10 +107,13 @@ bench_thread(void *arg, wait_result_t wr __unused)
 	}
 	memset((void *)a, 1, size);
 	memset((void *)b, 2, size);
-	os_atomic_inc(&bench.ready, relaxed);
-	while (!os_atomic_load(&bench.go, acquire)) {
-	}
-	bench.core[index] = (uint32_t)(__builtin_arm_rsr64("MPIDR_EL1") >> 8) & 0xff;
+	/* A spinning worker on every CPU can starve the thread that starts the test.
+	 * Register for the wakeup before publishing readiness so the signal cannot be lost. */
+	assert_wait((event_t)&bench.ready, THREAD_UNINT);
+	os_atomic_inc(&bench.ready, release);
+	thread_block(THREAD_CONTINUE_NULL);
+	bench.core[index] = (uint32_t)cpu_number();
+	bench.start[index] = mach_absolute_time();
 	for (int round = 0; round < 4; round++) {
 		uint64_t began, t;
 
@@ -123,6 +132,7 @@ bench_thread(void *arg, wait_result_t wr __unused)
 		absolutetime_to_nanoseconds(mach_absolute_time() - began, &t);
 		bench.ns[index][2] += t;
 	}
+	bench.end[index] = mach_absolute_time();
 	os_atomic_inc(&bench.done, release);
 	kmem_free(kernel_map, a, size);
 	kmem_free(kernel_map, b, size);
@@ -134,6 +144,7 @@ bench_all(void *arg __unused, wait_result_t wr __unused)
 	const uint32_t threads = MIN(ml_get_topology_info()->num_cpus, BENCH_THREADS);
 	const uint64_t mb = 4 * 16;                     /* per thread and test */
 	uint64_t total[3] = { 0, 0, 0 };
+	uint64_t first = UINT64_MAX, last = 0, elapsed;
 
 	delay_for_interval(2000, NSEC_PER_MSEC);
 	for (uintptr_t i = 0; i < threads; i++) {
@@ -146,13 +157,23 @@ bench_all(void *arg __unused, wait_result_t wr __unused)
 			os_atomic_inc(&bench.done, relaxed);
 		}
 	}
-	while (os_atomic_load(&bench.ready, relaxed) < threads) {
+	while (os_atomic_load(&bench.ready, acquire) < threads) {
 		delay_for_interval(1, NSEC_PER_MSEC);
 	}
-	os_atomic_store(&bench.go, 1, release);
+	thread_wakeup((event_t)&bench.ready);
 	while (os_atomic_load(&bench.done, acquire) < threads) {
 		delay_for_interval(1, NSEC_PER_MSEC);
 	}
+	for (uint32_t i = 0; i < threads; i++) {
+		if (!bench.end[i] || bench.core[i] != ml_get_topology_info()->cpus[i].cpu_id) {
+			tell("membench: incomplete run, worker %u missing or on the wrong CPU\n", i);
+			return;
+		}
+		first = MIN(first, bench.start[i]);
+		last = MAX(last, bench.end[i]);
+	}
+	absolutetime_to_nanoseconds(last - first, &elapsed);
+	tell("membench: %u CPUs, four rounds of 16 MiB per worker, elapsed %llu us\n", threads, elapsed / 1000);
 	for (uint32_t i = 0; i < threads; i++) {
 		tell("membench: all at once: core %u: writing %llu MB/s, reading %llu MB/s, copying %llu MB/s\n", bench.core[i],
 		    bench.ns[i][0] ? mb * 1000000000ull / bench.ns[i][0] : 0, bench.ns[i][1] ? mb * 1000000000ull / bench.ns[i][1] : 0,
