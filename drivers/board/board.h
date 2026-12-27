@@ -103,7 +103,7 @@ struct hakios_board {
 	/* the clocks the display block's registers need (soc: clocks { }) */
 	struct {
 		uint32_t gcc, gcc_disp_ahb_cbcr;
-		uint32_t dispcc, dispcc_mdss_gdscr, dispcc_mdss_ahb_cbcr;
+		uint32_t dispcc, dispcc_size, dispcc_mdss_gdscr, dispcc_mdss_ahb_cbcr;
 		uint32_t dispcc_mdss_pclk0_cbcr, dispcc_mdss_mdp_cbcr;  /* only looked at (display_probe=1); 0: not known */
 	} clocks;
 

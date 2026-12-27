@@ -613,6 +613,11 @@ def load_soc(path, problems):
         problems.add(shown(path), str(error))
         return None
     check_file(path, data, SOC_SCHEMA, problems)
+    clocks = data.get('clocks', {})
+    if isinstance(clocks, dict):
+        for key, offset in clocks.items():
+            if key.startswith('dispcc_mdss_') and isinstance(offset, int) and (offset & 3 or not 0 <= offset < 0x100000):
+                problems.add(f'{shown(path)} [clocks]', f'{key} must be a word offset below 0x100000')
     lpass = data.get('lpass')
     if isinstance(lpass, dict) and isinstance(lpass.get('swr_tx_pins'), list) and isinstance(lpass.get('swr_tx_slew'), list):
         pins, slew = lpass['swr_tx_pins'], lpass['swr_tx_slew']
@@ -1020,10 +1025,14 @@ def table_text(socs, boards):
             f'\t\t.features = {features},',
         ]
         if clocks:
+            # Display scan, clock diagnostics and DCS must map the same span. Some SoCs
+            # place MDSS registers beyond the first 16 KiB of the clock controller.
+            last = max((v for k, v in clocks.items() if k.startswith('dispcc_mdss_')), default=0)
+            dispcc_size = max(0x4000, (last + 0x1000) & ~0xfff)
             out += [
                 '\t\t.clocks = {',
                 f'\t\t\t.gcc = {clocks["gcc"]:#010x}, .gcc_disp_ahb_cbcr = {clocks.get("gcc_disp_ahb_cbcr", 0):#x},',
-                f'\t\t\t.dispcc = {clocks.get("dispcc", 0):#010x}, .dispcc_mdss_gdscr = {clocks.get("dispcc_mdss_gdscr", 0):#x},',
+                f'\t\t\t.dispcc = {clocks.get("dispcc", 0):#010x}, .dispcc_size = {dispcc_size:#x}, .dispcc_mdss_gdscr = {clocks.get("dispcc_mdss_gdscr", 0):#x},',
                 f'\t\t\t.dispcc_mdss_ahb_cbcr = {clocks.get("dispcc_mdss_ahb_cbcr", 0):#x},',
             ]
             if 'dispcc_mdss_pclk0_cbcr' in clocks or 'dispcc_mdss_mdp_cbcr' in clocks:

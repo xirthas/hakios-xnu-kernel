@@ -1869,13 +1869,14 @@ IOMobileFramebuffer::scanCalibrate(void)
 		printf("MiniIOMobileFramebuffer: panel scan: no readout seen in 100 ms: frames written at once\n");
 		return;
 	}
-	/* the beginning of a later readout, for the period */
+	/* Average several frame intervals: a single command-mode transfer can
+	 * start late just after the firmware handoff or a timing change. */
 	while ((now = mach_absolute_time()) < deadline) {
 		if (!hakios_display_scan(&frame, &line)) {
 			return;
 		}
 		now = mach_absolute_time();
-		if (frame != firstFrame && line >= 100 && line + 100 < fPanelHeight) {
+		if (frame - firstFrame >= 3 && line >= 100 && line + 100 < fPanelHeight) {
 			uint64_t later = now - (uint64_t) line * gPanel.line_ticks, period = (later - start) / (frame - firstFrame);
 			uint64_t ns;
 
@@ -1898,7 +1899,7 @@ IOMobileFramebuffer::scanCalibrate(void)
 		}
 		IODelay(40);
 	}
-	printf("MiniIOMobileFramebuffer: panel scan: no second readout in 100 ms: frames written at once\n");
+	printf("MiniIOMobileFramebuffer: panel scan: too few readouts in 100 ms: frames written at once\n");
 }
 /*
  * (backend soft) The light has changed: the frame in memory shown again, darkened as it now is, at

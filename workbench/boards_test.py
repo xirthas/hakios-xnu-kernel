@@ -744,6 +744,15 @@ class Generate(Sandbox):
         self.board('\tthermal {\n\t};\n', '')
         self.assertNotIn('.thermal = {', boards.table_text(*boards.load()))
 
+    def test_dispcc_mapping_covers_all_registers(self):
+        self.assertIn('.dispcc_size = 0x4000,', boards.table_text(*boards.load()))
+        self.soc('dispcc-mdss-gdscr = <0x3000>;', 'dispcc-mdss-gdscr = <0x9000>;')
+        self.assertIn('.dispcc_size = 0xa000,', boards.table_text(*boards.load()))
+        self.soc('dispcc-mdss-ahb-cbcr = <0x2080>;', 'dispcc-mdss-ahb-cbcr = <0xbffc>;')
+        self.assertIn('.dispcc_size = 0xc000,', boards.table_text(*boards.load()))
+        self.soc('0xbffc', '0xbfff')
+        self.assertIn('word offset', self.problems())
+
     def test_the_table_carries_the_values(self):
         text = boards.table_text(*boards.load())
         for expected in ('.name = "phone"', '.soc = "sm0001"', '.features = HAKIOS_HAS_CPUFREQ_EPSS,',
