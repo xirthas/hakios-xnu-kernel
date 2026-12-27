@@ -23,6 +23,9 @@ extern char log_text[];
 
 static unsigned scan_hz = 100, requests, interval = 1;
 static bool ignore_mode;
+#define TE_IO 0x1234
+static uint64_t te_start;
+static uint64_t te_clock(void);
 struct dsi_model {
 	uint32_t version, ctrl, status, dma_ctrl, length, tpg, int_enables, int_status;
 	uint32_t fifo[16];
@@ -137,6 +140,11 @@ model_trigger(void)
 uint32_t
 hakios_test_rd(vm_offset_t a)
 {
+	if (a == TE_IO) {
+		uint64_t elapsed = te_clock() - te_start;
+		/* A 100 Hz panel, with one pulse missing in the first sample. */
+		return elapsed / 10000 != 3 && elapsed % 10000 >= 5000;
+	}
 	if (a >= DSI_BASE && a < DSI_BASE + 0x400) {
 		m.accesses++;
 		switch (a - DSI_BASE) {
@@ -247,6 +255,12 @@ ml_io_map(vm_offset_t phys, vm_size_t size __unused)
 #define HAKIOS_MMIO_TEST 1
 #include "board/backlight.c"
 
+static uint64_t
+te_clock(void)
+{
+	return now_us();
+}
+
 /* Model independent controller frames even without any window-server activity. */
 bool hakios_display_scan_start(void) { return true; }
 bool hakios_display_scan_video(void) { return false; }
@@ -309,6 +323,16 @@ phone(const char *name, bool video)
 	c.ahb = 0x80000000;                     /* off */
 	c.gdsc_offset = strcmp(name, "phone-cmd") == 0 ? 0x3000 : 0x1004;
 	c.ahb_offset = strcmp(name, "phone-cmd") == 0 ? 0x2080 : 0x1050;
+}
+
+static void
+panel_missed_te(void)
+{
+	te_io = TE_IO;
+	te_start = te_clock();
+	uint32_t period = panel_te_us(10000);
+	CHECK(logged("possible missed TE edge") && panel_matches(period, 100), "fresh TE sample %u", period);
+	CHECK(!panel_matches(period, 50), "different rate still rejected");
 }
 
 static void
@@ -1000,6 +1024,7 @@ int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
+		{ "panel_missed_te", panel_missed_te },
 		{ "panel_unknown_source", panel_unknown_source }, { "panel_bad_interval", panel_bad_interval },
 		{ "panel_modes", panel_modes }, { "panel_rollback", panel_rollback }, { "panel_read_only", panel_read_only },
 		{ "command_panel", command_panel }, { "setup_put_back", setup_put_back }, { "controller_not_usable", controller_not_usable },

@@ -499,7 +499,7 @@ static vm_offset_t te_io;
 /* The controller can be free-running. Compare it to the panel's own TE
  * output without changing the pin configuration. */
 static uint32_t
-panel_te_us(void)
+panel_te_sample(void)
 {
 	if (!te_io) {
 		return 0;
@@ -519,6 +519,20 @@ panel_te_us(void)
 		delay(2);
 	} while (now_us() < end);
 	return 0;
+}
+
+/* Polling can miss a narrow TE pulse when preempted. If five TE
+ * intervals took about six INTF frames, take one fresh sample. Never
+ * substitute the controller period for the panel's own measurement. */
+static uint32_t
+panel_te_us(uint32_t period)
+{
+	uint32_t te = panel_te_sample();
+	if (period && te * 100 >= period * 114 && te * 100 <= period * 126) {
+		say("panel: possible missed TE edge (%u us vs INTF %u us), sampling again\n", te, period);
+		te = panel_te_sample();
+	}
+	return te;
 }
 
 /* Measure INTF edges, independently of fb_hz. Skip the first two edges
@@ -585,7 +599,7 @@ panel_write(const struct hakios_panel_mode *target)
 			return false;
 		}
 	}
-	uint32_t period = panel_period_us(), te = panel_te_us();
+	uint32_t period = panel_period_us(), te = panel_te_us(period);
 	say("panel: requested %u Hz, INTF period %u us, TE %u us\n", target->hz, period, te);
 	return panel_matches(period, target->hz) && (!te_io || panel_matches(te, target->hz));
 }
@@ -611,7 +625,7 @@ panel_select(const struct hakios_board *board, uint32_t hz)
 			return 0;
 		}
 	}
-	uint32_t period = panel_period_us(), te = panel_te_us();
+	uint32_t period = panel_period_us(), te = panel_te_us(period);
 	say("panel: firmware INTF period %u us, TE %u us\n", period, te);
 	for (unsigned i = 0; i < board->backlight.mode_count; i++) {
 		const struct hakios_panel_mode *m = &board->backlight.modes[i];
@@ -972,7 +986,7 @@ hakios_backlight_quiesce(void)
 	 * Check the actual cadence again before handing the display back. */
 	if (panel_rate) {
 		uint32_t period = panel_period_us();
-		say("panel: final INTF period %u us, TE %u us\n", period, panel_te_us());
+		say("panel: final INTF period %u us, TE %u us\n", period, panel_te_us(period));
 	}
 	if (panel_restore) {
 		bool ok = (!panel_restore->interval || hakios_display_interval(1)) && panel_write(panel_restore);
