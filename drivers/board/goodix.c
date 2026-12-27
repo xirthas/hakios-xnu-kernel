@@ -6,9 +6,7 @@
  *
  * There is no clock, pin, regulator or SPI framework in this kernel, so the driver does all of
  * it itself, in the order the vendor's Linux drivers do:
- *   power    the chip's I/O supply is LDO2 of the PM8350C, switched through RPMh (one request
- *            written into the "always on" processor's command slots); the analog supply is
- *            behind a GPIO
+ *   power    1.8 V I/O from RPMh, then analog power via a GPIO or a second RPMh regulator
  *   clocks   the serial engine's three clocks, by vote in the global clock controller
  *   pins     four GPIOs to the serial engine, plus reset, interrupt and the analog supply switch
  *   SPI      the serial engine ("GENI") in FIFO mode, polled; or, if the engine cannot be used,
@@ -96,12 +94,14 @@ goodix_wait_us(uint32_t us)
 #define PIN_CS                  ((unsigned)WIRED->chip_select)
 #define PIN_INT                 ((unsigned)WIRED->interrupt)    /* low = the chip has a report */
 #define PIN_RESET               ((unsigned)WIRED->reset)        /* low = in reset */
+/* A fixed controller has a second regulator and no vendor straps. Never turn its absent pins (-1) into TLMM offsets. */
+#define FIXED_GOODIX            (WIRED->analog_mv != 0)
 #define PIN_AVDD                ((unsigned)WIRED->analog_enable)        /* high = analog supply on */
 #define PIN_FOCALTECH_ID        ((unsigned)WIRED->vendor_pin[0])        /* FocalTech if this reads 0 ... */
 #define PIN_GOODIX_ID           ((unsigned)WIRED->vendor_pin[1])        /* ... and this reads 1 (sm8350-kernel-OKX convention) */
 #define PIN_FUNCTION_SPI        1       /* the serial engine's function on its pins */
 
-/* ---- the I/O supply (RPMh) ----------------------------------------------------------------------- */
+/* ---- power supplies (RPMh) ----------------------------------------------------------------------- */
 
 #define CMD_DB_PHYS             (hakios_board()->rpmh.cmd_db)           /* the SoC file's rpmh { } */
 #define CMD_DB_SIZE             (hakios_board()->rpmh.cmd_db_size)
@@ -159,48 +159,43 @@ rpmh_write(const uint32_t *address, const uint32_t *data, unsigned count)
 	return problem;
 }
 
-static uint32_t io_supply;      /* the regulator's RPMh address, once the supply has been asked for */
-static bool io_voted;           /* ... and the request sent: it is withdrawn when the chip is powered down */
+/* Keep the address of each vote that may need withdrawing, even when RPMh missed the deadline. */
+static uint32_t io_vote, analog_vote;
 
-/* The chip's I/O supply: 1.8 V from the regulator the board names (touch { } io-supply: for example "ldoc2", LDO2 of a PM8350C). Nothing else is connected to it. */
 static bool
-io_supply_on(void)
+supply_on(const char *name, uint32_t mv, uint32_t *vote)
 {
-	uint32_t base = rpmh_address(WIRED->io_supply);
+	uint32_t base = rpmh_address(name);
 	uint32_t address[3] = { base + VRM_VOLTAGE, base + VRM_ENABLE, base + VRM_MODE };
-	uint32_t data[3] = { 1800, 1, VRM_MODE_LDO_HPM };
+	uint32_t data[3] = { mv, 1, VRM_MODE_LDO_HPM };
 	const char *problem;
 
 	/* addresses of regulators ("VRM") have 4 in bits 19:16; anything else is not what we are looking for */
 	if (base == 0 || (base >> 16 & 0xf) != 4) {
-		printf("goodix: RPMh: no regulator \"%s\" (address %#x)\n", WIRED->io_supply, base);
+		printf("goodix: RPMh: no regulator \"%s\" (address %#x)\n", name, base);
 		return false;
 	}
-	printf("goodix: RPMh: %s is at %#x; slot status %#x, control %#x, irq enable %#x status %#x\n", WIRED->io_supply, base,
+	printf("goodix: RPMh: %s is at %#x; slot status %#x, control %#x, irq enable %#x status %#x\n", name, base,
 	    rd(TCS(TCS_STATUS)), rd(TCS(TCS_CONTROL)), rd(TCS(TCS_IRQ_ENABLE)), rd(TCS(TCS_IRQ_STATUS)));
-	io_supply = base;
 	problem = rpmh_write(address, data, 3);
-	/* (a request without an answer was triggered all the same and may be in force: withdrawn like one that was answered, as board/ddr.c does) */
-	io_voted = problem == NULL || strcmp(problem, RPMH_SAYS_NO_ANSWER) == 0;
+	if (problem == NULL || strcmp(problem, RPMH_SAYS_NO_ANSWER) == 0) {
+		*vote = base;
+	}
 	if (problem != NULL) {
 		return false;
 	}
-	printf("goodix: I/O supply on (1.8 V)\n");
+	printf("goodix: %s on (%u mV)\n", name, mv);
 	return true;
 }
 
-/* The I/O supply's request withdrawn. True when RPMh has said it is done: then the chip has no supply of ours. */
-static bool
-io_supply_off(void)
+static void
+supply_off(uint32_t *vote)
 {
-	uint32_t address = io_supply + VRM_ENABLE, off = 0;
+	uint32_t address = *vote + VRM_ENABLE, off = 0;
 
-	if (rpmh_write(&address, &off, 1) != NULL) {
-		return false;
+	if (*vote && rpmh_write(&address, &off, 1) == NULL) {
+		*vote = 0;
 	}
-	io_voted = false;
-	printf("goodix: I/O supply off\n");
-	return true;
 }
 
 /* ---- clocks (GCC) -------------------------------------------------------------------------------- */
@@ -463,7 +458,19 @@ goodix_probe(bool verbose)
 	}
 	touch_address = le32(info + offset + 44);
 	command_address = le32(info + offset + 0);      /* (the "misc" part: the command buffer comes first) */
-	if (offset + 122 + 20 + 2 <= length) {
+	/* Berlin firmware with inline axes puts them right after the report sizes (goodix_ic_info_misc).
+	 * Verify both strides before using the fixed 8-byte reader. Older descriptions have a separate panel block. */
+	if (FIXED_GOODIX) {
+		if (offset + 56 + 2 > length || le16(info + offset + 48) != 8 || le16(info + offset + 50) != 8) {
+			printf("goodix: unsupported report sizes or truncated chip description\n");
+			return false;
+		}
+		uint16_t x = le16(info + offset + 52), y = le16(info + offset + 54);
+		if (x && y) {
+			max_x = x;
+			max_y = y;
+		}
+	} else if (offset + 122 + 20 + 2 <= length) {
 		uint16_t x = le16(info + offset + 122 + 16), y = le16(info + offset + 122 + 18);
 
 		if (x && y) {
@@ -523,6 +530,7 @@ goodix_command(uint8_t command, uint8_t data)
 /* What has been seen so far: said once a minute, so that the end of the log always tells. */
 static struct {
 	uint32_t polls, reports, touches, bad, last_x, last_y;
+	uint32_t downs, moves, ups, peak;
 } seen;
 
 /* Which fingers were down in the last report, and where. */
@@ -574,6 +582,7 @@ static void
 goodix_report(const uint8_t *touches, uint32_t count)
 {
 	static unsigned shown;
+	unsigned active = 0;
 
 	believed_at = micros_now();
 	for (int i = 0; i < GOODIX_MAX_TOUCHES; i++) {
@@ -591,6 +600,7 @@ goodix_report(const uint8_t *touches, uint32_t count)
 			shown++;
 			printf("goodix: finger %u at %u, %u (of %u x %u)\n", id, x, y, max_x, max_y);
 		}
+		active++;
 		seen.touches++;
 		seen.last_x = x;
 		seen.last_y = y;
@@ -604,18 +614,24 @@ goodix_report(const uint8_t *touches, uint32_t count)
 		}
 		contact[id].seen = true;
 		if (!contact[id].down) {
+			seen.downs++;
 			hakios_touch_post(HAKIOS_TOUCH_DOWN, id, x, y);
 		} else if (contact[id].x != x || contact[id].y != y) {
+			seen.moves++;
 			hakios_touch_post(HAKIOS_TOUCH_MOVE, id, x, y);
 		}
 		contact[id].down = true;
 		contact[id].x = x;
 		contact[id].y = y;
 	}
+	if (active > seen.peak) {
+		seen.peak = active;
+	}
 	/* a finger that is no longer in the report has lifted */
 	for (uint32_t id = 0; id < GOODIX_MAX_TOUCHES; id++) {
 		if (contact[id].down && !contact[id].seen) {
 			contact[id].down = false;
+			seen.ups++;
 			hakios_touch_post(HAKIOS_TOUCH_UP, id, contact[id].x, contact[id].y);
 		}
 	}
@@ -1192,6 +1208,9 @@ static enum touch_chip touch_chip;
 static enum touch_chip
 touch_chip_detect(void)
 {
+	if (FIXED_GOODIX) {
+		return TOUCH_GOODIX;
+	}
 	gpio_configure(PIN_FOCALTECH_ID, 0, PULL_NONE, 2, false);
 	gpio_configure(PIN_GOODIX_ID, 0, PULL_NONE, 2, false);
 	if (gpio_get(PIN_GOODIX_ID) && !gpio_get(PIN_FOCALTECH_ID)) {
@@ -1240,17 +1259,20 @@ static void
 show_state(const char *when)
 {
 	printf("goodix: %s: votes %#x, clocks %#x %#x %#x, rate cfg %#x dfs %#x; pins cs/clk/mosi/miso cfg %#x %#x %#x %#x,"
-	    " reset %#x/%u, int %#x/%u, avdd %#x/%u, straps %u %u\n", when, rd(GCC_VOTE), rd(GCC_QUP_M_AHB_CBCR),
+	    " reset %#x/%u, int %#x/%u\n", when, rd(GCC_VOTE), rd(GCC_QUP_M_AHB_CBCR),
 	    rd(GCC_QUP_S_AHB_CBCR), rd(GCC_SE_CBCR), rd(GCC_SE_CFG), rd(GCC_SE_DFSR), rd(GPIO_CFG(PIN_CS)),
 	    rd(GPIO_CFG(PIN_CLK)), rd(GPIO_CFG(PIN_MOSI)), rd(GPIO_CFG(PIN_MISO)), rd(GPIO_CFG(PIN_RESET)),
-	    rd(GPIO_IO(PIN_RESET)), rd(GPIO_CFG(PIN_INT)), rd(GPIO_IO(PIN_INT)), rd(GPIO_CFG(PIN_AVDD)), rd(GPIO_IO(PIN_AVDD)),
-	    gpio_get(PIN_FOCALTECH_ID), gpio_get(PIN_GOODIX_ID));
+	    rd(GPIO_IO(PIN_RESET)), rd(GPIO_CFG(PIN_INT)), rd(GPIO_IO(PIN_INT)));
+	if (!FIXED_GOODIX) {
+		printf("goodix: avdd %#x/%u, straps %u %u\n", rd(GPIO_CFG(PIN_AVDD)), rd(GPIO_IO(PIN_AVDD)),
+		    gpio_get(PIN_FOCALTECH_ID), gpio_get(PIN_GOODIX_ID));
+	}
 }
 
 static bool reset_driven, int_pulled, avdd_on;    /* what power_on() did, for power_down() */
 
 /*
- * Power the chip up from nothing, in the vendor driver's order. False when its I/O supply did not come up: then nothing
+ * Power the chip up from nothing, in the vendor driver's order. False when a supply did not come up: then nothing
  * more is driven, neither the analog supply nor a pin the chip would be powered through without it -- the interrupt
  * line's pull-up is such a pin, and is switched on only once the supply is.
  */
@@ -1259,14 +1281,20 @@ power_on(void)
 {
 	gpio_output(PIN_RESET, false, PULL_UP, 8);
 	reset_driven = true;
-	if (!io_supply_on()) {
+	if (!supply_on(WIRED->io_supply, 1800, &io_vote)) {
 		return false;
 	}
 	gpio_configure(PIN_INT, 0, PULL_UP, 8, false);
 	int_pulled = true;
 	sleep_ms(3);
-	gpio_output(PIN_AVDD, true, PULL_NONE, 2);
-	avdd_on = true;
+	if (FIXED_GOODIX) {
+		if (!supply_on(WIRED->analog_supply, WIRED->analog_mv, &analog_vote)) {
+			return false;
+		}
+	} else {
+		gpio_output(PIN_AVDD, true, PULL_NONE, 2);
+		avdd_on = true;
+	}
 	sleep_ms(15);
 	return true;
 }
@@ -1275,19 +1303,20 @@ power_on(void)
  * Everything power_on(), clocks_on() and the bus did, undone, in the vendor driver's order (goodix_berlin_power_off():
  * reset, then the analog supply, then the I/O supply): the chip deselected while it still has its supply, held in
  * reset, its analog supply switched off, the clocks' votes this driver took given back and the engine's RCG put
- * back, and the I/O supply's request withdrawn. Once RPMh says the supply is off, nothing of ours drives the chip or pulls one of its lines up:
+ * back. Withdraw the I/O vote only for a private supply. After reset on a shared rail or confirmed power-off
  * the bus pins are let go. Without an answer the chip may still be powered, and chip select stays high. Neither
  * sleeps nor takes a lock at the run's end (leaving): bounded by RPMh's own wait.
  */
 static void
 power_down(void)
 {
-	if (bus_taken && io_voted) {
+	if (bus_taken && io_vote) {
 		gpio_output(PIN_CS, true, PULL_NONE, 2);        /* (also the end of a transfer that was cut off) */
 	}
 	if (reset_driven) {
 		gpio_output(PIN_RESET, false, PULL_NONE, 2);
 	}
+	supply_off(&analog_vote);
 	if (avdd_on) {
 		gpio_output(PIN_AVDD, false, PULL_NONE, 2);
 		avdd_on = false;
@@ -1297,10 +1326,11 @@ power_down(void)
 		int_pulled = false;
 	}
 	(void)hakios_cc_undo(&gcc_journal);
-	if (io_voted) {
-		(void)io_supply_off();
+	/* RPMh has one AP vote per resource. Clearing a shared rail here would blank the display. */
+	if (!WIRED->io_shared) {
+		supply_off(&io_vote);
 	}
-	if (bus_taken && !io_voted) {
+	if (bus_taken && (!io_vote || WIRED->io_shared)) {
 		gpio_configure(PIN_CS, 0, PULL_NONE, 2, false);
 		gpio_configure(PIN_CLK, 0, PULL_NONE, 2, false);
 		gpio_configure(PIN_MOSI, 0, PULL_NONE, 2, false);
@@ -1332,10 +1362,12 @@ bring_up(void)
 
 	show_state("as found");
 	touch_chip = touch_chip_detect();
-	printf("goodix: ID gpio%u=%u gpio%u=%u: selected %s\n", PIN_GOODIX_ID, gpio_get(PIN_GOODIX_ID), PIN_FOCALTECH_ID,
-	    gpio_get(PIN_FOCALTECH_ID), chip_name());
+	if (!FIXED_GOODIX) {
+		printf("goodix: ID gpio%u=%u gpio%u=%u: selected %s\n", PIN_GOODIX_ID, gpio_get(PIN_GOODIX_ID), PIN_FOCALTECH_ID,
+		    gpio_get(PIN_FOCALTECH_ID), chip_name());
+	}
 	if (!power_on()) {
-		printf("goodix: the chip's I/O supply is not on: nothing more powered or driven\n");
+		printf("goodix: power sequence failed\n");
 		return false;
 	}
 
@@ -1359,14 +1391,14 @@ bring_up(void)
 		if (chip_probe(true)) {
 			return true;
 		}
-		printf("goodix: %s did not answer through the serial engine; trying the pins by hand\n", chip_name());
-	} else {
-		printf("goodix: %s; driving the pins by hand\n", problem);
+		problem = "no reply through the serial engine";
 	}
+	printf("goodix: %s; driving the pins by hand\n", problem);
 
-	/* by hand; which of the two data pins is the input is not written down anywhere, so try both */
+	/* Some engines expose only DMA. Use GPIO SPI in the declared direction on fixed panels.
+	 * Only the older, vendor-strapped boards need to probe both possible data pin assignments. */
 	spi_transfer = bitbang_transfer;
-	for (int attempt = 0; attempt < 2; attempt++) {
+	for (int attempt = 0; attempt < (FIXED_GOODIX ? 1 : 2); attempt++) {
 		bitbang_in = attempt == 0 ? PIN_MISO : PIN_MOSI;
 		bitbang_out = attempt == 0 ? PIN_MOSI : PIN_MISO;
 		bitbang_init();
@@ -1439,9 +1471,11 @@ goodix_thread(__unused void *parameter, __unused wait_result_t result)
 	if (looking_only) {
 		/* (the clock controller and the pins are always reachable; the serial engine, behind its clocks, is not read) */
 		show_state("as found (touchscreen=-1: looking only)");
-		printf("goodix: touchscreen=-1: the straps read gpio%u=%u gpio%u=%u (%s); nothing powered, configured or sent\n",
-		    PIN_GOODIX_ID, gpio_get(PIN_GOODIX_ID), PIN_FOCALTECH_ID, gpio_get(PIN_FOCALTECH_ID),
-		    gpio_get(PIN_GOODIX_ID) && !gpio_get(PIN_FOCALTECH_ID) ? "FocalTech" : "Goodix");
+		if (!FIXED_GOODIX) {
+			printf("goodix: touchscreen=-1: the straps read gpio%u=%u gpio%u=%u (%s); nothing powered, configured or sent\n",
+			    PIN_GOODIX_ID, gpio_get(PIN_GOODIX_ID), PIN_FOCALTECH_ID, gpio_get(PIN_FOCALTECH_ID),
+			    gpio_get(PIN_GOODIX_ID) && !gpio_get(PIN_FOCALTECH_ID) ? "FocalTech" : "Goodix");
+		}
 		thread_terminate(current_thread());
 		return;
 	}
@@ -1455,7 +1489,7 @@ goodix_thread(__unused void *parameter, __unused wait_result_t result)
 		return;
 	}
 	if (!bring_up()) {
-		printf("goodix: no %s touch screen; what was switched on for it is off again\n", chip_name());
+		printf("goodix: no %s touch screen; stopping\n", chip_name());
 		power_down();
 		thread_terminate(current_thread());
 		return;
@@ -1520,22 +1554,27 @@ goodix_thread(__unused void *parameter, __unused wait_result_t result)
 /*
  * At the run's end and on a panic's way out (osfmk/arm64/loader_return.c): the poll thread stopped, and the chip
  * powered down if it was powered up -- chip select high while it has its supply, reset low, the analog supply off,
- * and the I/O supply's request withdrawn without RPMh's lock, as the other drivers withdraw theirs there.
+ * and any private I/O supply released without RPMh's lock, as the other drivers withdraw theirs there.
  */
 void
 hakios_goodix_quiesce(void)
 {
 	__atomic_store_n(&leaving, true, __ATOMIC_SEQ_CST);
 	/* (nothing switched on, or all of it off again already: a chip that was not found) */
-	if (tlmm == 0 || !(io_voted || avdd_on || int_pulled || bus_taken || gcc_journal.count != 0)) {
+	if (tlmm == 0 || !(io_vote || analog_vote || avdd_on || int_pulled || bus_taken || gcc_journal.count != 0)) {
 		return;
 	}
 	for (unsigned i = 0; i < 100 && __atomic_load_n(&busy, __ATOMIC_SEQ_CST); i++) {
 		spin_us(1000);          /* (the thread finishing the report it reads: 100 ms at most, a stopped core's never ends) */
 	}
 	power_down();
-	printf("goodix: at the run's end: %u reports in %u looks; the chip held in reset, its analog supply off, its I/O supply %s\n",
-	    seen.reports, seen.polls, io_voted ? "STILL ASKED FOR" : "off");
+	/* Count releases from complete reports separately from recovery after silence or reset. */
+	if (touch_chip == TOUCH_GOODIX) {
+		printf("goodix: contacts: %u down, %u move, %u up, peak %u\n", seen.downs, seen.moves, seen.ups, seen.peak);
+	}
+	printf("goodix: at the run's end: %u reports in %u looks (%u bad), %u finger positions; AVDD %s, IOVDD %s\n",
+	    seen.reports, seen.polls, seen.bad, seen.touches, analog_vote ? "still requested" : "off",
+	    WIRED->io_shared ? "shared" : io_vote ? "still requested" : "off");
 }
 
 void
@@ -1553,10 +1592,11 @@ hakios_goodix_init(void)
 		printf("touch: disabled: the SoC file does not say where the pins, the clock controller and RPMh are (pins { }, clocks { }, rpmh { })\n");
 		return;
 	}
-	if (WIRED->serial_engine == 0 || WIRED->io_supply == NULL || WIRED->analog_enable < 0 || WIRED->vendor_pin[0] < 0 ||
-	    WIRED->vendor_pin[1] < 0 || WIRED->max_x < 2 || WIRED->max_y < 2) {
-		printf("touch: disabled: the board file does not say how the controller is wired (touch { }, with analog-enable, "
-		    "vendor-pins and coordinates)\n");
+	if (WIRED->serial_engine == 0 || WIRED->io_supply == NULL || WIRED->max_x < 2 || WIRED->max_y < 2 ||
+	    (FIXED_GOODIX ? (WIRED->analog_supply == NULL || WIRED->analog_enable >= 0 ||
+	    WIRED->vendor_pin[0] >= 0 || WIRED->vendor_pin[1] >= 0) :
+	    (WIRED->analog_enable < 0 || WIRED->vendor_pin[0] < 0 || WIRED->vendor_pin[1] < 0))) {
+		printf("touch: disabled: incomplete touch wiring or coordinates\n");
 		return;
 	}
 	max_x = focaltech_max_x = WIRED->max_x;

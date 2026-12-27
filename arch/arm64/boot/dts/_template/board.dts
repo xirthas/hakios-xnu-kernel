@@ -104,6 +104,9 @@
 		// analog-supply = "ldoc7";     // touch-ft3658u: its 3.3 V supply the same way
 		// analog-enable = <107>;       // touch-goodix: the GPIO that switches its analog supply on (avdd-gpio)
 		// vendor-pins = <68 96>;       // touch-goodix: the two straps that say whose controller is fitted
+		// For fixed Goodix with RPMh AVDD, replace analog-enable and vendor-pins with
+		// analog-supply = "ldob4"; and analog-millivolts = <2800>; (use the regulator's actual setting).
+		// io-shared;                   // keep the I/O rail up if it also powers the display
 		// coordinates = <10800 24000>; // touch-goodix: the largest x and y it reports (goodix,panel-max-x and -y,
 		//                              // or focaltech,display-coords' last two, of the controller's node);
 		//                              // touch-ft3658u the same, 1080 x 2400 when it is left out

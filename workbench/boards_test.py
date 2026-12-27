@@ -960,6 +960,21 @@ class Generate(Sandbox):
                      '.interrupt = 81, .reset = 105,', '.analog_enable = 107, .vendor_pin = { 68, 96 },', '.io_supply = "ldoc2",',
                      '.max_x = 10800, .max_y = 24000,'):
             self.assertIn(line, table)
+        # A fixed Goodix needs neither the vendor straps nor a GPIO to switch its second regulator.
+        fixed = plain + wiring + ('\t\tanalog-supply = "ldob4";\n\t\tanalog-millivolts = <2800>;\n'
+                                  '\t\tio-shared;\n\t\tcoordinates = <1200 2400>;\n') + end
+        path.write_text(fixed)
+        self.assertEqual(self.problems(), '')
+        table = boards.table_text(*boards.load())
+        self.assertIn('.analog_enable = -1, .vendor_pin = { -1, -1 },', table)
+        self.assertIn('.analog_supply = "ldob4", .analog_mv = 2800, .io_shared = 1', table)
+        for before, after in [('ldob4', 'ldoc2'), ('2800', '2800000'), ('io-shared;', 'analog-enable = <107>;'),
+                              ('io-shared;', 'vendor-pins = <68 96>;'), ('analog-supply = "ldob4";', ''),
+                              ('analog-millivolts = <2800>;', '')]:
+            path.write_text(fixed.replace(before, after))
+            self.assertIn('touch { }', self.problems())
+        path.write_text(fixed.replace('"touch-goodix"', '"touch-ft3658u"'))
+        self.assertIn('touch-ft3658u does not support', self.problems())
         # the other controller's driver needs its second supply, and no strap
         path.write_text((plain + wiring + end).replace('"touch-goodix"', '"touch-ft3658u"'))
         self.assertEqual(self.problems(), 'devices/phone/board.dts: feature "touch-ft3658u" needs analog-supply in touch { } of the board file')

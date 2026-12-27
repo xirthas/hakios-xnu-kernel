@@ -212,7 +212,11 @@ feature named after the part and the wiring it expects (`touch-goodix`, `haptic-
   engine or other pins: fill in `touch { }` of the board file. `arch/arm64/boot/dts/_template/board.dts` says
   where each value is in the device tree and in the SoC's clock driver;
   `tools/qupclocks.py gcc-SOC.c WRAPPER ENGINE` reads the engine's clocks and their votes out of
-  that driver for you.
+  that driver for you. For a fixed Goodix Berlin controller with two RPMh supplies and no straps,
+  give `analog-supply` and `analog-millivolts` in place of `analog-enable` and `vendor-pins`.
+  This variant expects 8-byte headers and points, with the axes immediately after the size fields in
+  `goodix_ic_info_misc`. Check the order of MISO, MOSI, clock and CS before using GPIO SPI.
+  Set `io-shared` when the display needs the same 1.8 V rail after the controller stops.
 - If its touch controller is **a FocalTech chip on I2C** (a `focaltech,...` node under an `i2c@` bus
   of the device tree: FT5x06, FT5x46, FT6x36 and their relatives, common on Snapdragon phones): list
   `touch-ft5x06` and fill in `touch-i2c { }` -- the bus's two pins, the address, interrupt and reset, how many

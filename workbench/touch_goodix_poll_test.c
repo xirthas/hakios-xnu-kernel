@@ -240,6 +240,9 @@ two_fingers(void)
 	report(GOODIX_STATUS_TOUCH, 2);
 	goodix_poll();
 	CHECK(chip.reads == 1 && posts == 2, "one read for two: %u reads, %u posts", chip.reads, posts);
+	report(GOODIX_STATUS_TOUCH, 0);
+	goodix_poll();
+	CHECK(seen.peak == 2 && seen.downs == 2 && seen.ups == 2, "both fingers lifted");
 }
 
 /* three fingers: the rest read after the header, from where it ends */
@@ -802,7 +805,7 @@ static struct {
 	bool busy, deaf;                        /* the slot set never idle; RPMh never says done */
 	uint32_t control, irq_status, enabled, address[16], data[16];
 	unsigned triggers;
-	bool supply_on, withdrawn;
+	bool supply_on, withdrawn, analog_on;
 	bool cs_high_at_off;                    /* chip select driven high when the supply was withdrawn */
 } rpmh;
 
@@ -831,7 +834,7 @@ driven_high(unsigned n)
 static bool
 chip_on(void)
 {
-	return pin.present && rpmh.supply_on && driven_high(PIN_AVDD) && driven_high(PIN_RESET);
+	return pin.present && rpmh.supply_on && (FIXED_GOODIX ? rpmh.analog_on : driven_high(PIN_AVDD)) && driven_high(PIN_RESET);
 }
 
 /* the bit the chip puts on its data-out pin for the bit just clocked */
@@ -921,6 +924,9 @@ model_wr(vm_offset_t address, uint32_t value)
 			if (!(rpmh.control & 1u << 24) && (value & 1u << 24) && (value & 1u << 16)) {
 				rpmh.triggers++;
 				for (unsigned c = 0; c < 16; c++) {
+					if ((rpmh.enabled & 1u << c) && rpmh.address[c] == LDO + 0x104) {
+						rpmh.analog_on = rpmh.data[c] != 0;
+					}
 					if ((rpmh.enabled & 1u << c) && rpmh.address[c] == LDO + 4) {
 						rpmh.supply_on = rpmh.data[c] != 0;
 						if (!rpmh.supply_on) {
@@ -998,6 +1004,74 @@ waited_for(const char *text, unsigned ms)
 		usleep(5000);
 	}
 	return logged(text);
+}
+
+/* Dual-regulator wiring, with no straps and the inline axes in the misc block. */
+static void
+fixed_panel(bool shared)
+{
+	static struct hakios_board panel;
+	struct cmd_db_entry *entry = (struct cmd_db_entry *)database.header.data;
+	uint8_t *misc = chip.info + LISTS_END;
+
+	wired_phone(true);
+	panel = *hakios_board();
+	panel.touch.analog_enable = panel.touch.vendor_pin[0] = panel.touch.vendor_pin[1] = -1;
+	panel.touch.analog_supply = "ldob4";
+	panel.touch.analog_mv = 2800;
+	panel.touch.io_shared = shared;
+	found = &panel;
+	mapped();
+	database.header.slave[0].count = 2;
+	memcpy(entry[1].id, "ldob4", 5);
+	entry[1].address = LDO + 0x100;
+	misc[48] = misc[50] = 8;
+	misc[53] = 4;
+	misc[55] = 8;
+	sum_into(chip.info, LISTS_END + 144);
+}
+
+static void
+fixed_look_only(void)
+{
+	fixed_panel(true);
+	boot_args = "touchscreen=-1";
+	hakios_goodix_init();
+	CHECK(waited_for("looking only", 1000), "fixed controller: %s", log_text);
+	CHECK(!logged("straps") && !reset_driven && !rpmh.triggers && !bus_taken, "pins and supplies left alone");
+}
+
+static void
+fixed_gpio_spi(void)
+{
+	fixed_panel(true);
+	CHECK(bring_up(), "fixed panel on GPIO SPI: %s", log_text);
+	CHECK(rpmh.supply_on && rpmh.analog_on && rpmh.data[0] == 2800 && !pin.int_pulled_unpowered, "both rails");
+	CHECK(max_x == 1024 && max_y == 2048 && bitbang_in == PIN_MISO, "inline axes and board pin order");
+	power_down();
+	CHECK(rpmh.supply_on && !rpmh.analog_on && !rpmh.withdrawn, "display still powered");
+}
+
+static void
+fixed_bad_stride(void)
+{
+	fixed_panel(false);
+	chip.info[LISTS_END + 50] = 12;
+	sum_into(chip.info, LISTS_END + 144);
+	CHECK(!bring_up() && logged("unsupported report sizes"), "unsupported point size: %s", log_text);
+	CHECK(bitbang_in == PIN_MISO, "never reverse known pins");
+	power_down();
+	CHECK(!rpmh.supply_on && !rpmh.analog_on, "both private rails released");
+}
+
+static void
+fixed_missing_supply(void)
+{
+	fixed_panel(false);
+	database.header.slave[0].count = 1;
+	CHECK(!power_on() && rpmh.supply_on && !rpmh.analog_on, "only the first rail: %s", log_text);
+	power_down();
+	CHECK(rpmh.withdrawn && !rpmh.supply_on, "partial power-up unwound");
 }
 
 /* RPMh does not take the I/O supply's request: the interrupt line is not pulled up into a chip without a supply */
@@ -1129,6 +1203,8 @@ main(int argc, char **argv)
 		{ "nothing_new", nothing_new }, { "bad_header", bad_header }, { "bad_fingers", bad_fingers },
 		{ "at_the_edge", at_the_edge }, { "asks_to_be_reset", asks_to_be_reset }, { "another_request", another_request },
 		{ "lifted", lifted }, { "reset_lifts", reset_lifts }, { "reads_failing_lift", reads_failing_lift }, { "asks_to_be_reset_with_more_bits", asks_to_be_reset_with_more_bits },
+		{ "fixed_look_only", fixed_look_only },
+		{ "fixed_gpio_spi", fixed_gpio_spi }, { "fixed_bad_stride", fixed_bad_stride }, { "fixed_missing_supply", fixed_missing_supply },
 		{ "the_chips_description", the_chips_description }, { "coordinates_not_described", coordinates_not_described },
 		{ "descriptions_not_believed", descriptions_not_believed }, { "a_command", a_command },
 		{ "focaltech_already_running", focaltech_already_running }, { "focaltech_without_firmware", focaltech_without_firmware },

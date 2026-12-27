@@ -143,6 +143,7 @@ BOARD_SCHEMA = {
     'touch': {'serial_engine': (int, True), 'clocks': ([int], True), 'vote_register': (int, True), 'votes': ([int], True),
               'bus_pins': ([int], True),
               'interrupt': (int, True), 'reset': (int, True), 'io_supply': (str, True), 'analog_supply': (str, False),
+              'analog_millivolts': (int, False), 'io_shared': (bool, False),
               'analog_enable': (int, False), 'vendor_pins': ([int], False), 'coordinates': ([int], False)},
     # a touch controller on two of the SoC's pins as I2C (board/ft5x06.c): nothing of a serial engine's
     'touch_i2c': {'sda': (int, True), 'scl': (int, True), 'interrupt': (int, True), 'reset': (int, True),
@@ -341,8 +342,11 @@ def feature_needs(feature, board, soc):
     if section and section not in board:
         needs.append(f'[{section}] in the board file')
     touch = board.get('touch')
-    if isinstance(touch, dict) and any(key not in touch for key in TOUCH_NEEDS.get(feature, ())):
-        needs.append(' and '.join(key for key in TOUCH_NEEDS[feature] if key not in touch) + ' in [touch] of the board file')
+    required = TOUCH_NEEDS.get(feature, ())
+    if feature == 'touch-goodix' and isinstance(touch, dict) and 'analog_millivolts' in touch:
+        required = ('analog_supply', 'coordinates')
+    if isinstance(touch, dict) and any(key not in touch for key in required):
+        needs.append(' and '.join(key for key in required if key not in touch) + ' in [touch] of the board file')
     wired = board.get('touch_i2c')
     if feature == 'touch-ft5x06' and isinstance(wired, dict) and ('io_supply' in wired or 'analog_supply' in wired) and \
             'rpmh' not in soc:
@@ -409,6 +413,9 @@ def features_text():
                            for section, keys in part.items()) or 'nothing' for part in (of_soc, of_board)]
         out.append(f'| `{feature}` | {cells[0]} | {cells[1]} | `{FEATURE_BOOTARGS.get(feature, "")}` |')
     out += ['',
+            'For a fixed Goodix controller with two RPMh supplies, replace `analog_enable` and `vendor_pins`',
+            'with `analog_supply` and `analog_millivolts`. Set `io_shared` if the display also needs the I/O rail.',
+            '',
             'The brightness (`[backlight]`), the thermal floors (`[thermal]`), the PMIC\'s clock (`[rtc]`, which',
             'needs `[spmi]` in the SoC file) and the partition that may be written (`[storage]`) are not',
             'features: a board has them by giving the section. `display-scan` follows a video panel\'s readout as well.',
@@ -747,6 +754,14 @@ def load(problems=None):
             if len(touch['bus_pins']) != 4 or len(touch.get('vendor_pins', [0, 0])) != 2 or \
                     any(not 0 <= pin <= 255 for pin in wires) or len(set(wires)) != len(wires):
                 problems.add(f'{rel} [touch]', 'bus_pins are four, vendor_pins two; every pin is a different pin of the SoC, 0 to 255')
+            if 'touch-ft3658u' in data.get('features', []) and ('analog_millivolts' in touch or touch.get('io_shared')):
+                problems.add(f'{rel} [touch]', 'touch-ft3658u does not support analog_millivolts or io_shared')
+            if 'analog_millivolts' in touch:
+                names = [touch['io_supply'], touch.get('analog_supply', '')]
+                if not 2600 <= touch['analog_millivolts'] <= 3300 or 'analog_enable' in touch or 'vendor_pins' in touch:
+                    problems.add(f'{rel} [touch]', 'analog_millivolts requires 2600 to 3300 mV and no analog_enable or vendor_pins')
+                if names[0] == names[1] or any(not re.fullmatch(r'[a-z0-9.]{1,7}', name) for name in names):
+                    problems.add(f'{rel} [touch]', 'io_supply and analog_supply must name two different RPMh regulators')
             if 'coordinates' in touch and (len(touch['coordinates']) != 2 or 0 in touch['coordinates']):
                 problems.add(f'{rel} [touch]', 'coordinates are the largest x and y the controller reports: two numbers, not 0')
             if not 0 < touch['vote_register'] < 0x100000 or touch['vote_register'] & 3:
@@ -1133,6 +1148,10 @@ def table_text(socs, boards):
             straps = touch.get('vendor_pins', [-1, -1])
             supplies = f'.io_supply = {c_string(touch["io_supply"])}' + (
                 f', .analog_supply = {c_string(touch["analog_supply"])}' if 'analog_supply' in touch else '')
+            if 'analog_millivolts' in touch:
+                supplies += f', .analog_mv = {touch["analog_millivolts"]}'
+            if touch.get('io_shared'):
+                supplies += ', .io_shared = 1'
             out += [
                 '\t\t.touch = {',
                 f'\t\t\t.serial_engine = {touch["serial_engine"]:#010x},',
