@@ -31,6 +31,7 @@ kern_return_t processor_exit(processor_t processor);
 
 /* osfmk/arm64/psci_smp.c and gic_v3_irq.c */
 void psci_smp_init(void);
+void psci_smp_configure_spill(void);
 kern_return_t psci_smp_start_cpu(int cpu);
 void psci_smp_cpu_running(void);
 void psci_smp_cpu_off(void) __dead2;
@@ -266,6 +267,8 @@ cpusReady(thread_call_param_t, thread_call_param_t)
 	looks++;
 	if (running == topology) {
 		ml_cpu_init_completed();
+		/* Edge builds its default migration policy in ml_cpu_init_completed(). */
+		psci_smp_configure_spill();
 		hakios_cpus_ready = true;
 		snprintf(line, sizeof(line), "GenericARMPE: all %u processors are running (%s): the scheduler is told\n", topology,
 		    states);

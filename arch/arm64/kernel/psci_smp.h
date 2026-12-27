@@ -17,6 +17,7 @@ __BEGIN_DECLS
 
 extern int              hakios_bind_core(int cpu);
 extern void             psci_smp_init(void);
+extern void             psci_smp_configure_spill(void);
 extern kern_return_t    psci_smp_start_cpu(int cpu);
 extern void             psci_smp_cpu_reached(uint32_t stage);
 extern void             psci_smp_cpu_running(void);

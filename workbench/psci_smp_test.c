@@ -182,6 +182,35 @@ static uint64_t firmware(uint64_t function, uint64_t arg1, uint64_t arg2, uint64
 #define __asm__(...)
 #define volatile(...)   ("" ::: "memory"); x0 = firmware(x0, x1, x2, x3)
 #define GENERIC_PSCI_SMP 1
+/* Record the actual row-major perfcontrol mask and policy, including reversed pset IDs. */
+#define CONFIG_SCHED_EDGE 1
+enum { PSET_AMP_E, PSET_AMP_P };
+static struct test_pset { unsigned pset_id, pset_type; } sets[2], *pset_array[] = { sets, sets + 1 }, *sched_boot_pset;
+static unsigned sched_num_psets, updates;
+typedef struct { unsigned sce_migration_weight, sce_migration_allowed, sce_steal_allowed; } sched_clutch_edge;
+static sched_clutch_edge policy[4];
+
+static void
+sched_perfcontrol_edge_matrix_get(sched_clutch_edge *edges, bool *mask, uint64_t flags, uint64_t n)
+{
+	for (unsigned i = 0; i < n * n; i++) {
+		if (mask[i]) {
+			edges[i] = policy[i];
+		}
+	}
+}
+
+static void
+sched_perfcontrol_edge_matrix_set(sched_clutch_edge *edges, bool *mask, uint64_t flags, uint64_t n)
+{
+	for (unsigned i = 0; i < n * n; i++) {
+		if (mask[i]) {
+			policy[i] = edges[i];
+			updates++;
+		}
+	}
+}
+
 #include "../arch/arm64/kernel/psci_smp.c"
 
 /* what the system's sleep on the boot processor calls (no scenario here sleeps it) */
@@ -397,6 +426,35 @@ ending_core_takes_device_interrupts(void)
 }
 
 static void
+opt_in_spill(void)
+{
+	for (unsigned e = 0; e < 2; e++) {
+		unsigned p = 1 - e, ep = 2 * e + p, pe = 2 * p + e;
+		sets[e] = (struct test_pset){ e, PSET_AMP_E };
+		sets[p] = (struct test_pset){ p, PSET_AMP_P };
+		policy[ep] = (sched_clutch_edge){ 0 };
+		policy[pe] = (sched_clutch_edge){ 73, 1, 1 };
+		updates = 0;
+		sched_boot_pset = &sets[e];
+		sched_num_psets = 2;
+		boot_args = "";
+		psci_smp_configure_spill();
+		boot_args = "cpu_spill=1";
+		sched_num_psets = 1;
+		psci_smp_configure_spill();
+		sched_num_psets = 2;
+		sched_boot_pset = &sets[p];
+		psci_smp_configure_spill();
+		CHECK(!updates, "defaults, single pset and P boot unchanged");
+		sched_boot_pset = &sets[e];
+		psci_smp_configure_spill();
+		psci_smp_configure_spill();
+		CHECK(updates == 1 && policy[ep].sce_migration_allowed && policy[ep].sce_steal_allowed &&
+		    policy[ep].sce_migration_weight == 73, "only mirrored P -> E once for boot pset %u", e);
+	}
+}
+
+static void
 bind_worker(void)
 {
 	static struct test_proc p = { PROCESSOR_IDLE - 1 };
@@ -417,6 +475,7 @@ main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "bind_worker", bind_worker },
+		{ "opt_in_spill", opt_in_spill },
 		{ "refused_start_not_counted", refused_start_not_counted },
 		{ "new_core_ends_system_at_once", new_core_ends_system_at_once },
 		{ "late_fault_of_another_core", late_fault_of_another_core },

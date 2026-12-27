@@ -673,6 +673,41 @@ psci_smp_sleep_boot_cpu(void)
 
 
 /*
+ * cpu_spill=1 lets ordinary threads spill onto performance cores when booting on an efficiency core.
+ * Edge initially prefers the boot pset for every thread group. Without Apple's performance
+ * controller, its one-way P -> E policy can leave the entire P cluster idle under load.
+ * Mirror the default weighted edge only on a two-pset E/P system. The legacy perfcontrol
+ * interface covers the uniform non-RT buckets and leaves the separate realtime policy alone.
+ */
+void
+psci_smp_configure_spill(void)
+{
+#if CONFIG_SCHED_EDGE
+	uint32_t on = 0;
+	if (!PE_parse_boot_argn("cpu_spill", &on, sizeof(on)) || on != 1 ||
+	    sched_num_psets != 2 || sched_boot_pset->pset_type != PSET_AMP_E) {
+		return;
+	}
+	unsigned e = sched_boot_pset->pset_id, p = 1 - e;
+	if (pset_array[p]->pset_type != PSET_AMP_P) {
+		return;
+	}
+	unsigned ep = 2 * e + p, pe = 2 * p + e;
+	sched_clutch_edge edges[4] = { 0 };
+	bool mask[4] = { false };
+	mask[ep] = mask[pe] = true;
+	sched_perfcontrol_edge_matrix_get(edges, mask, 0, 2);
+	if (!edges[ep].sce_migration_allowed && !edges[ep].sce_steal_allowed &&
+	    edges[pe].sce_migration_allowed && edges[pe].sce_steal_allowed) {
+		edges[ep] = edges[pe];
+		mask[pe] = false;
+		sched_perfcontrol_edge_matrix_set(edges, mask, 0, 2);
+		loader_log_line("psci: cpu_spill=1 enabled weighted E -> P migration and stealing\n");
+	}
+#endif
+}
+
+/*
  * The slower cores (ml_parse_cpu_topology(): an L2 access penalty, the loader's "small-core"; none with
  * boot-arg small_cores=0), for kernel work that streams through memory and should leave the faster
  * ones to the user interface (iokit/Kernel/MiniIOMobileFramebuffer.cpp): how many the topology has,
