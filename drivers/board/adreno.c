@@ -4500,6 +4500,35 @@ hakios_display_scan(uint32_t *frame, uint32_t *line)
 	return true;
 }
 
+/* Command-mode SDE (sde_hw_intf.c): firmware may be submitting a frame
+ * on every TE even when a panel expects the source to skip frames. Only
+ * change the count on an already enabled auto-refresh engine. Zero is
+ * a read-only preflight: firmware must be feeding frames on every TE. */
+#define INTF_TEAR_AUTOREFRESH_CONFIG 0x2b4
+#define INTF_AUTOREFRESH_ENABLE      (1u << 31)
+bool hakios_display_interval(unsigned frames);
+bool
+hakios_display_interval(unsigned frames)
+{
+	uint32_t f, l;
+	if (frames > 2 || scan_video || !hakios_display_scan(&f, &l) ||
+	    display->intf_at + INTF_TEAR_AUTOREFRESH_CONFIG + sizeof(uint32_t) > disp_intf.size) {
+		return false;
+	}
+	vm_offset_t reg = disp_intf.base + display->intf_at + INTF_TEAR_AUTOREFRESH_CONFIG;
+	uint32_t value = rd(reg), wanted = INTF_AUTOREFRESH_ENABLE | frames;
+	if (!frames) {
+		return value == (INTF_AUTOREFRESH_ENABLE | 1);
+	}
+	if (value != (INTF_AUTOREFRESH_ENABLE | 1) && value != (INTF_AUTOREFRESH_ENABLE | 2)) {
+		return false;
+	}
+	if (value != wanted) {
+		wr(reg, wanted);
+	}
+	return rd(reg) == wanted;
+}
+
 /*
  * Boot-arg gpu=1: is this the phone, and is its GPU's firmware in the small image? Then the
  * GPU is started and kept for the system to draw with, which is what

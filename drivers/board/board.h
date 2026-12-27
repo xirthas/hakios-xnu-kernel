@@ -94,6 +94,17 @@ enum {
 	HAKIOS_CPUFREQ_OSM  = 1,                /* "osm": the OSM's firmware of the SDM845 to the SM8250 */
 };
 
+/* Short and long DCS packets are not interchangeable, even with two data bytes.
+ * Only timing changes that keep the DSI link configuration are supported. */
+struct hakios_panel_cmd {
+	uint8_t type, length, data[12];
+};
+
+struct hakios_panel_mode {
+	uint32_t hz, count, interval;
+	const struct hakios_panel_cmd *commands;
+};
+
 struct hakios_board {
 	const char *name;                       /* /chosen/darwin-board */
 	const char *description;
@@ -127,6 +138,9 @@ struct hakios_board {
 		uint8_t lsb_first;              /* (2 bytes) least significant first */
 		uint32_t dsi;                   /* the DSI controller's registers */
 		uint32_t raw_min, raw_max;      /* the panel's numbers for the lowest and highest brightness */
+		uint32_t te_io;                 /* optional read-only GPIO input for panel TE */
+		uint32_t mode_count;
+		const struct hakios_panel_mode *modes;
 		uint32_t raw_restore;           /* what the panel is left at for the loader */
 	} backlight;
 

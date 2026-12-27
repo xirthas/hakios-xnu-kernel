@@ -297,9 +297,13 @@ micros(uint64_t absolute)
 	return ns / 1000;
 }
 
+static uint32_t gPanelHz;
 static inline uint32_t
 refreshHz(void)
 {
+	if (gPanelHz) {
+		return gPanelHz;
+	}
 	return gRefreshHz >= 1 && gRefreshHz <= 240 ? gRefreshHz : kFBRefreshHz;
 }
 static inline uint32_t
@@ -326,6 +330,7 @@ recStep(void)
  * The model: a readout began at `start` (the counter said `frame`), they come every `period`, and a
  * line takes `line_ticks` to read out. It is kept up to date from the counters (scanObserve()).
  */
+extern "C" uint32_t hakios_panel_hz(void);
 extern "C" bool hakios_display_scan_start(void);
 extern "C" bool hakios_display_scan(uint32_t * frame, uint32_t * line);
 extern "C" bool hakios_display_scan_video(void);
@@ -962,6 +967,9 @@ IOMobileFramebuffer::start(IOService * provider)
 	/* (the frame: rows of 4 bytes a pixel, padded to 64 bytes as IOSurface pads them, and a little to spare) */
 	fScanLead = usToAbs(gScanLeadUs >= 1000 && gScanLeadUs <= 8000 ? gScanLeadUs : 2000);
 	if (gScan) {
+		/* Select an optional hardware timing before calibrating vsync and
+		 * publishing the mode. fb_hz alone never programs the panel. */
+		gPanelHz = hakios_panel_hz();
 		scanCalibrate();
 	}
 	if (gDoubleBuffer || hakios_backlight_soft()) {

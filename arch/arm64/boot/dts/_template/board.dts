@@ -42,6 +42,15 @@
 		// restore = <307>;             // qcom,mdss-brightness-init-level: the panel is left at this for the loader
 		// bytes = <2>;                 // 2 when max is above 255
 		// byte-order = "msb-first";    // "msb-first" when the node has qcom,mdss-dsi-bl-inverted-dbv, else "lsb-first"
+		// Optional: panel_hz requires display-scan and command-mode DCS.
+		// Describe at least two timings with the same PHY. Each LP packet
+		// is hex type 15 or 39 followed by its payload. Use the vendor table.
+		// te-pin = <0>;              // optional panel TE input, sampled without changing the mux
+		// mode@0 {
+			// hz = <60>;
+			// interval = <2>;           // optional SDE auto-refresh interval in TE pulses
+			// commands = "15 aa 00";
+		// };
 	};
 
 	// Holding the processors back when hot (Documentation/thermal.md). Leave the section out until thermal { } and

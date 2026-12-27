@@ -21,6 +21,8 @@ extern char log_text[];
 #define GCC_BASE        0x00100000u
 #define DISPCC_BASE     0x0af00000u
 
+static unsigned scan_hz = 100, requests, interval = 1;
+static bool ignore_mode;
 struct dsi_model {
 	uint32_t version, ctrl, status, dma_ctrl, length, tpg, int_enables, int_status;
 	uint32_t fifo[16];
@@ -74,9 +76,6 @@ model_trigger(void)
 	if ((m.dma_ctrl & (1u << 28)) == 0 || (m.dma_ctrl & (3u << 30)) != 0) {
 		model_error("triggered without embedded mode, or broadcast");
 	}
-	if (m.dma_ctrl & (1u << 26)) {
-		model_error("triggered in low power mode: a panel takes its brightness at high speed");
-	}
 	/* a command goes between two frames: after one's end (video), not while one is on its way (command) */
 	if ((m.ctrl & 2) && !(m.int_status & 0x10000)) {
 		model_error("triggered in the middle of a frame (video mode)");
@@ -99,7 +98,16 @@ model_trigger(void)
 	if ((b[3] & 0x80) == 0) {
 		model_error("not marked the last command");
 	}
-	if (type == 0x39) {
+	if (m.dma_ctrl & (1u << 26)) {
+		unsigned index = type == 0x39 ? 4 : 0;
+		if (b[index] != 0xab || (type == 0x39 && b[0] != 2)) {
+			model_error("unexpected low-power timing packet");
+		}
+		requests++;
+		if (!ignore_mode && !m.deaf_for) {
+			scan_hz = b[index + 1];
+		}
+	} else if (type == 0x39) {
 		unsigned wc = b[0] | b[1] << 8;
 
 		if (wc != 3 || (b[3] & 0x40) == 0 || b[4] != 0x51) {
@@ -239,6 +247,24 @@ ml_io_map(vm_offset_t phys, vm_size_t size __unused)
 #define HAKIOS_MMIO_TEST 1
 #include "board/backlight.c"
 
+/* Model independent controller frames even without any window-server activity. */
+bool hakios_display_scan_start(void) { return true; }
+bool hakios_display_scan_video(void) { return false; }
+bool hakios_display_interval(unsigned frames)
+{
+	if (frames) {
+		interval = frames;
+	}
+	return frames || interval == 1;
+}
+bool
+hakios_display_scan(uint32_t *frame, uint32_t *line)
+{
+	*frame = (uint32_t)(now_us() * scan_hz / 1000000);
+	*line = 1;
+	return true;
+}
+
 /* ---- the scenarios ------------------------------------------------------------------------------ */
 
 static int failures;
@@ -283,6 +309,52 @@ phone(const char *name, bool video)
 	c.ahb = 0x80000000;                     /* off */
 	c.gdsc_offset = strcmp(name, "phone-cmd") == 0 ? 0x3000 : 0x1004;
 	c.ahb_offset = strcmp(name, "phone-cmd") == 0 ? 0x2080 : 0x1050;
+}
+
+static void
+panel_modes(void)
+{
+	phone("phone-cmd", false);
+	boot_args = "backlight=2 fb_scan=1 panel_hz=50";
+	CHECK(hakios_panel_hz() == 50 && scan_hz == 50 && interval == 1, "measured slower timing");
+	CHECK(hakios_panel_hz() == 50 && requests == 1, "startup only once");
+	hakios_backlight_quiesce();
+	CHECK(requests == 2 && scan_hz == 100 && interval == 1 && !m.errors, "returned to firmware timing");
+}
+
+static void
+panel_rollback(void)
+{
+	phone("phone-cmd", false);
+	boot_args = "backlight=2 fb_scan=1 panel_hz=50";
+	ignore_mode = true;
+	CHECK(hakios_panel_hz() == 100 && requests == 2 && !m.errors, "unconfirmed change rolled back");
+}
+
+static void
+panel_unknown_source(void)
+{
+	phone("phone-cmd", false);
+	boot_args = "backlight=2 fb_scan=1 panel_hz=50";
+	scan_hz = 75;
+	CHECK(!hakios_panel_hz() && !requests, "no command without a known restore sequence");
+}
+
+static void
+panel_bad_interval(void)
+{
+	phone("phone-cmd", false);
+	boot_args = "backlight=2 fb_scan=1 panel_hz=50";
+	interval = 2;
+	CHECK(hakios_panel_hz() == 100 && !requests && interval == 2, "firmware cadence left alone");
+}
+
+static void
+panel_read_only(void)
+{
+	phone("phone-cmd", false);
+	boot_args = "backlight=1 fb_scan=1 panel_hz=50";
+	CHECK(!hakios_panel_hz() && !m.writes && !requests, "read-only probe cannot switch modes");
 }
 
 static void
@@ -928,6 +1000,8 @@ int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
+		{ "panel_unknown_source", panel_unknown_source }, { "panel_bad_interval", panel_bad_interval },
+		{ "panel_modes", panel_modes }, { "panel_rollback", panel_rollback }, { "panel_read_only", panel_read_only },
 		{ "command_panel", command_panel }, { "setup_put_back", setup_put_back }, { "controller_not_usable", controller_not_usable },
 		{ "controller_2_2", controller_2_2 }, { "controller_2_1", controller_2_1 },
 		{ "controller_off", controller_off }, { "panel_of_the_other_mode", panel_of_the_other_mode }, { "video_panel", video_panel }, { "look_only", look_only }, { "look_only_clocks_off", look_only_clocks_off },

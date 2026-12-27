@@ -212,9 +212,11 @@ bl_step(uint32_t now, uint32_t target)
 #define DSI_CMD_LAST                    0x80
 #define DSI_CMD_LONG                    0x40
 
+/* Timing commands can be long packets even when the payload fits a
+ * short one. Preserve the panel's type instead of inferring it from size. */
 static inline unsigned
-bl_dcs_brightness_words(uint32_t raw, unsigned bytes, bool little_endian, unsigned channel, uint32_t words[4],
-    uint32_t *length_out)
+bl_dcs_words(unsigned type, const uint8_t *data, unsigned bytes, unsigned channel,
+    uint32_t words[4], uint32_t *length_out)
 {
 	uint8_t b[16];
 	unsigned length, n;
@@ -222,23 +224,20 @@ bl_dcs_brightness_words(uint32_t raw, unsigned bytes, bool little_endian, unsign
 	for (unsigned i = 0; i < sizeof(b); i++) {
 		b[i] = 0xff;
 	}
-	channel &= 3;
-	if (bytes == 1) {
-		b[0] = DCS_SET_DISPLAY_BRIGHTNESS;
-		b[1] = (uint8_t)(raw > 0xff ? 0xff : raw);
-		b[2] = (uint8_t)(channel << 6 | DSI_DT_DCS_SHORT_WRITE_1);
+	b[2] = (uint8_t)((channel & 3) << 6 | type);
+	if (type == DSI_DT_DCS_SHORT_WRITE_1 && bytes == 2) {
+		b[0] = data[0];
+		b[1] = data[1];
 		b[3] = DSI_CMD_LAST;
 		length = 4;
-	} else if (bytes == 2) {
-		raw = raw > 0xffff ? 0xffff : raw;
-		b[0] = 3;                       /* word count, low byte */
-		b[1] = 0;                       /* ... high byte */
-		b[2] = (uint8_t)(channel << 6 | DSI_DT_DCS_LONG_WRITE);
+	} else if (type == DSI_DT_DCS_LONG_WRITE && bytes && bytes <= sizeof(b) - 4) {
+		b[0] = (uint8_t)bytes;
+		b[1] = 0;
 		b[3] = DSI_CMD_LAST | DSI_CMD_LONG;
-		b[4] = DCS_SET_DISPLAY_BRIGHTNESS;
-		b[5] = (uint8_t)(little_endian ? raw & 0xff : raw >> 8);
-		b[6] = (uint8_t)(little_endian ? raw >> 8 : raw & 0xff);
-		length = 7;                     /* padded with 0xff to 8 */
+		for (unsigned i = 0; i < bytes; i++) {
+			b[4 + i] = data[i];
+		}
+		length = 4 + bytes;
 	} else {
 		return 0;
 	}
@@ -251,6 +250,24 @@ bl_dcs_brightness_words(uint32_t raw, unsigned bytes, bool little_endian, unsign
 		words[n++] = 0;
 	}
 	return n;
+}
+
+static inline unsigned
+bl_dcs_brightness_words(uint32_t raw, unsigned bytes, bool little_endian, unsigned channel, uint32_t words[4],
+    uint32_t *length_out)
+{
+	uint8_t data[3] = { DCS_SET_DISPLAY_BRIGHTNESS };
+	if (bytes == 1) {
+		data[1] = (uint8_t)(raw > 0xff ? 0xff : raw);
+		return bl_dcs_words(DSI_DT_DCS_SHORT_WRITE_1, data, 2, channel, words, length_out);
+	}
+	if (bytes != 2) {
+		return 0;
+	}
+	raw = raw > 0xffff ? 0xffff : raw;
+	data[1] = (uint8_t)(little_endian ? raw : raw >> 8);
+	data[2] = (uint8_t)(little_endian ? raw >> 8 : raw);
+	return bl_dcs_words(DSI_DT_DCS_LONG_WRITE, data, 3, channel, words, length_out);
 }
 
 #endif /* _HAKIOS_BACKLIGHT_CORE_H */

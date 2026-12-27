@@ -134,7 +134,9 @@ BOARD_SCHEMA = {
     '': {'name': (str, True), 'description': (str, True), 'soc': (str, True), 'features': ([str], True)},
     'backlight': {'type': (('dcs', 'soft', 'none'), True), 'panel_mode': (('command', 'video'), False),
                   'min': (int, False), 'max': (int, False), 'restore': (int, False), 'bytes': (int, False),
-                  'byte_order': (('msb-first', 'lsb-first'), False)},
+                  'byte_order': (('msb-first', 'lsb-first'), False),
+                  'te_pin': (int, False),
+                  'modes': ([{'hz': (int, True), 'interval': (int, False), 'commands': ([str], True)}], False)},
     'thermal': {'floor_mhz': ([int], False)},
     'torch': {'flash': (int, True), 'alarm': (int, True)},
     'haptic': {'sda': (int, True), 'scl': (int, True), 'reset': (int, True), 'interrupt': (int, True),
@@ -691,6 +693,26 @@ def load(problems=None):
         if not well_formed:
             continue
         light = data.get('backlight', {})
+        modes = light.get('modes', [])
+        if 'te_pin' in light and (light['te_pin'] > 255 or not soc.get('pins', {}).get('tlmm')):
+            problems.add(rel, 'te_pin needs a TLMM pin from 0 to 255')
+        if modes:
+            # Require a way back to the original mode. Only one fixed PHY and
+            # independent, bounded LP DCS writes are supported by this path.
+            if light.get('type') != 'dcs' or light.get('panel_mode') != 'command' or 'display-scan' not in data['features']:
+                problems.add(rel, 'panel modes require command-mode DCS and display-scan')
+            if not 2 <= len(modes) <= 8 or len({m['hz'] for m in modes}) != len(modes):
+                problems.add(rel, 'expected 2 to 8 distinct panel rates')
+            intervals = [m.get('interval') for m in modes]
+            if any(v is not None for v in intervals) and (not all(v in (1, 2) for v in intervals) or
+                    len({m['hz'] * m['interval'] for m in modes}) != 1):
+                problems.add(rel, 'all intervals must be 1 or 2 TE pulses at one common source rate')
+            for m in modes:
+                if not 45 <= m['hz'] <= 130 or not 1 <= len(m['commands']) <= 16:
+                    problems.add(rel, 'expected 45 to 130 Hz and 1 to 16 DCS commands')
+                for cmd in m['commands']:
+                    if not re.fullmatch(r'(?:15(?: [0-9a-fA-F]{2}){2}|39(?: [0-9a-fA-F]{2}){1,12})', cmd):
+                        problems.add(rel, 'expected DCS type 15 with 2 bytes or 39 with 1 to 12 bytes')
         if light.get('type') == 'dcs':
             for key in ('panel_mode', 'min', 'max', 'bytes'):
                 if key not in light:
@@ -1051,8 +1073,20 @@ def table_text(socs, boards):
                 f'\t\t\t.type = {kind}, .video_mode = {int(light["panel_mode"] == "video")}, .bytes = {light["bytes"]},',
                 f'\t\t\t.lsb_first = {int(light.get("byte_order") == "lsb-first")}, .dsi = {soc["display"]["dsi0"]:#010x},',
                 f'\t\t\t.raw_min = {light["min"]}, .raw_max = {light["max"]}, .raw_restore = {light.get("restore", 0)},',
-                '\t\t},',
             ]
+            if 'te_pin' in light:
+                out.append(f'\t\t\t.te_io = {soc["pins"]["tlmm"] + 0x1000 * light["te_pin"] + 4:#x},')
+            if modes := light.get('modes'):
+                out += [f'\t\t\t.mode_count = {len(modes)}, .modes = (const struct hakios_panel_mode[]) {{']
+                for m in modes:
+                    out.append(f'\t\t\t\t{{ {m["hz"]}, {len(m["commands"])}, {m.get("interval", 0)}, (const struct hakios_panel_cmd[]) {{')
+                    for cmd in m['commands']:
+                        kind, *data = bytes.fromhex(cmd)
+                        payload = ', '.join(f'{v:#04x}' for v in data)
+                        out.append(f'\t\t\t\t\t{{ {kind:#04x}, {len(data)}, {{ {payload} }} }},')
+                    out.append('\t\t\t\t} },')
+                out.append('\t\t\t},')
+            out.append('\t\t},')
         else:
             out.append(f'\t\t.backlight = {{ .type = {kind} }},')
         virtio = soc.get('virtio')

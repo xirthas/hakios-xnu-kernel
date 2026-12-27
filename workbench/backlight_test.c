@@ -145,6 +145,15 @@ test_dcs(void)
 	uint32_t w[4] = { 0 }, length = 0;
 	unsigned n;
 
+	/* Preserve the packet type even when a long payload is only two bytes. */
+	const uint8_t cmd[] = { 0xab, 0x01, 2, 3, 4, 5 };
+	n = bl_dcs_words(0x39, cmd, 2, 0, w, &length);
+	CHECK(n == 2 && length == 8 && w[0] == 0xc0390002 && w[1] == 0xffff01ab, "two-byte long packet");
+	n = bl_dcs_words(0x39, cmd, sizeof(cmd), 0, w, &length);
+	CHECK(n == 4 && length == 12 && w[1] == 0x030201ab && w[2] == 0xffff0504 && !w[3], "six-byte packet");
+	CHECK(!bl_dcs_words(0x39, cmd, 13, 0, w, &length) && !bl_dcs_words(0x15, cmd, 3, 0, w, &length),
+	    "invalid packet sizes");
+
 	/* 0x51, then 0x07 0xff for 2047 (MSB first) */
 	n = bl_dcs_brightness_words(2047, 2, false, 0, w, &length);
 	CHECK(n == 2 && length == 8, "n %u length %u", n, length);

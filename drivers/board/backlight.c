@@ -108,6 +108,9 @@ static bool chosen;
 static LCK_GRP_DECLARE(bl_lock_group, "backlight");
 static LCK_MTX_DECLARE(bl_choose_lock, &bl_lock_group);
 
+static uint32_t panel_rate;
+static uint32_t panel_select(const struct hakios_board *board, uint32_t hz);
+
 static void
 bl_choose(void)
 {
@@ -177,6 +180,19 @@ bl_choose(void)
 		say("backlight: %s: no complete DCS profile (DSI %#x, %u to %u, %u bytes): nothing done\n", profile.board,
 		    profile.dsi, profile.raw_min, profile.raw_max, profile.bytes);
 		profile.backend = BL_NONE;
+	}
+	/* panel_hz=N selects a board timing before scan calibration or the first brightness write.
+	 * Both the framebuffer and the backlight driver get here. Serialize their startup. */
+	if (board && board->backlight.mode_count && PE_parse_boot_argn("panel_hz", &value, sizeof(value)) && value) {
+		/* fb_scan=0 must also prevent the mode probe from touching INTF. */
+		uint32_t scan = 1;
+		PE_parse_boot_argn("fb_scan", &scan, sizeof(scan));
+		if (mode == 2 && scan && profile.backend == BL_DCS && !profile.video_mode &&
+		    profile.dsi == board->backlight.dsi) {
+			panel_rate = panel_select(board, value);
+		} else {
+			say("panel: switching needs fb_scan=1 and backlight=2 on the board's command-mode DSI\n");
+		}
 	}
 	chosen = true;                  /* (last: whoever finds it set finds the profile filled) */
 	lck_mtx_unlock(&bl_choose_lock);
@@ -372,10 +388,9 @@ static bool found_known, found_cmd_mode;
 static uint32_t found_dma_control;
 
 static bool
-dcs_send(uint32_t raw)
+dcs_transfer(const uint32_t *words, unsigned n, uint32_t length, uint32_t raw, bool timing)
 {
-	uint32_t words[4], length = 0, control, dma_control;
-	unsigned n = bl_dcs_brightness_words(raw, profile.bytes, profile.little_endian, 0, words, &length);
+	uint32_t control, dma_control;
 	bool sent, error;
 	uint64_t began = now_us();
 
@@ -400,6 +415,10 @@ dcs_send(uint32_t raw)
 		while ((rd(dsi + DSI_STATUS) & DSI_STATUS_CMD_MDP_BUSY) && now_us() < until) {
 			delay(50);
 		}
+		/* A partial mode switch must never overlap a frame in flight. */
+		if (timing && (rd(dsi + DSI_STATUS) & DSI_STATUS_CMD_MDP_BUSY)) {
+			return false;
+		}
 	}
 	if (!found_known) {
 		found_dma_control = rd(dsi + DSI_COMMAND_MODE_DMA_CTRL);
@@ -419,13 +438,14 @@ dcs_send(uint32_t raw)
 	wr(dsi + DSI_TPG_DMA_FIFO_RESET, 1);
 	delay(1);
 	wr(dsi + DSI_TPG_DMA_FIFO_RESET, 0);
-	/* the command into the FIFO, then the length, embedded mode, high speed, this controller alone, and go */
+	/* Timing packets use LP mode. Brightness keeps high-speed mode. */
 	wr(dsi + DSI_TEST_PATTERN_GEN_CTRL, TPG_CMD_DMA_FIFO);
 	for (unsigned i = 0; i < n; i++) {
 		wr(dsi + DSI_TEST_PATTERN_GEN_CMD_DMA_INIT_VAL, words[i]);
 	}
 	dma_control = found_dma_control;
-	wr(dsi + DSI_COMMAND_MODE_DMA_CTRL, (dma_control & ~(DMA_CTRL_BROADCAST | DMA_CTRL_LOW_POWER)) | DMA_CTRL_EMBEDDED);
+	wr(dsi + DSI_COMMAND_MODE_DMA_CTRL, (dma_control & ~(DMA_CTRL_BROADCAST | DMA_CTRL_LOW_POWER)) |
+	    DMA_CTRL_EMBEDDED | (timing ? DMA_CTRL_LOW_POWER : 0));
 	wr(dsi + DSI_DMA_CMD_LENGTH, length);
 	wr(dsi + DSI_CMD_MODE_DMA_SW_TRIGGER, 1);
 	sent = int_wait(INT_CMD_DMA_DONE, 20000);
@@ -439,6 +459,10 @@ dcs_send(uint32_t raw)
 		wr(dsi + DSI_CTRL, rd(dsi + DSI_CTRL) & ~DSI_CTRL_CMD_MODE);
 	}
 	int_clear(INT_CMD_DMA_DONE);
+	/* Timing sequences stop on the first failure. Never retry a lone packet. */
+	if (timing) {
+		return sent && !(rd(dsi + DSI_INT_CTRL) & INT_ERROR);
+	}
 	if (!sent) {
 		/* (one may be lost to a moment's trouble; more in a row and the controller is not listening) */
 		broken = broken || ++unsent >= DCS_UNSENT_MAX;
@@ -455,6 +479,181 @@ dcs_send(uint32_t raw)
 	error_said = error;
 	(void)began;
 	return true;
+}
+
+static bool
+dcs_send(uint32_t raw)
+{
+	uint32_t words[4], length = 0;
+	unsigned n = bl_dcs_brightness_words(raw, profile.bytes, profile.little_endian, 0, words, &length);
+	return dcs_transfer(words, n, length, raw, false);
+}
+
+extern bool hakios_display_scan_start(void);
+extern bool hakios_display_interval(unsigned frames);
+extern bool hakios_display_scan(uint32_t *frame, uint32_t *line);
+extern bool hakios_display_scan_video(void);
+static const struct hakios_panel_mode *panel_restore;
+static vm_offset_t te_io;
+
+/* The controller can be free-running. Compare it to the panel's own TE
+ * output without changing the pin configuration. */
+static uint32_t
+panel_te_us(void)
+{
+	if (!te_io) {
+		return 0;
+	}
+	uint64_t end = now_us() + 140000, start = 0;
+	unsigned edges = 0, last = rd(te_io) & 1;
+	do {
+		unsigned level = rd(te_io) & 1;
+		if (level && !last) {
+			if (!edges++) {
+				start = now_us();
+			} else if (edges == 6) {
+				return (uint32_t)((now_us() - start) / 5);
+			}
+		}
+		last = level;
+		delay(2);
+	} while (now_us() < end);
+	return 0;
+}
+
+/* Measure INTF edges, independently of fb_hz. Skip the first two edges
+ * (a switch can take effect on the following frame) and average six periods.
+ * Bound the wait even if firmware stops supplying frames. */
+static uint32_t
+panel_period_us(void)
+{
+	uint32_t frame, line, first, last;
+	uint64_t start = 0, end = now_us() + 200000;
+
+	if (!hakios_display_scan(&first, &line)) {
+		return 0;
+	}
+	last = first;
+	do {
+		delay(50);
+		if (!hakios_display_scan(&frame, &line)) {
+			return 0;
+		}
+		if (frame != last) {
+			last = frame;
+			if (!start && frame - first >= 2) {
+				start = now_us();
+				first = frame;
+			} else if (start && frame - first >= 6) {
+				return (uint32_t)((now_us() - start) / (frame - first));
+			}
+		}
+	} while (now_us() < end);
+	return 0;
+}
+
+/* Nominal rates need a little tolerance for the panel oscillator. */
+static bool
+panel_matches(uint32_t period, uint32_t hz)
+{
+	uint64_t product = (uint64_t)period * hz;
+	return product >= 950000 && product <= 1050000;
+}
+
+static bool
+panel_write(const struct hakios_panel_mode *target)
+{
+	for (unsigned i = 0; i < target->count; i++) {
+		const struct hakios_panel_cmd *cmd = &target->commands[i];
+		uint32_t words[4], length = 0;
+		unsigned n = bl_dcs_words(cmd->type, cmd->data, cmd->length, 0, words, &length);
+		if (!dcs_transfer(words, n, length, 0, true)) {
+			say("panel: %u Hz packet %u failed\n", target->hz, i);
+			return false;
+		}
+	}
+	if (target->interval > 1) {
+		/* A source-following panel needs a gap before it slows its own TE.
+		 * Allow six nominal periods, then resume one transfer per TE so
+		 * that the new, slower rate is not divided a second time. */
+		bool changed = hakios_display_interval(target->interval);
+		if (changed) {
+			delay(6000000 / target->hz);
+		}
+		if (!hakios_display_interval(1) || !changed) {
+			say("panel: auto-refresh change failed\n");
+			return false;
+		}
+	}
+	uint32_t period = panel_period_us(), te = panel_te_us();
+	say("panel: requested %u Hz, INTF period %u us, TE %u us\n", target->hz, period, te);
+	return panel_matches(period, target->hz) && (!te_io || panel_matches(te, target->hz));
+}
+
+static uint32_t
+panel_select(const struct hakios_board *board, uint32_t hz)
+{
+	const struct hakios_panel_mode *target = NULL, *original = NULL;
+
+	for (unsigned i = 0; i < board->backlight.mode_count; i++) {
+		if (board->backlight.modes[i].hz == hz) {
+			target = &board->backlight.modes[i];
+		}
+	}
+	if (!target || !hakios_display_scan_start() || hakios_display_scan_video() || !dcs_start() || profile.video_mode) {
+		say("panel: %u Hz unavailable, leaving firmware timing\n", hz);
+		return 0;
+	}
+	if (board->backlight.te_io) {
+		te_io = ml_io_map(board->backlight.te_io, 4);
+		if (!te_io) {
+			say("panel: cannot observe TE, no switch\n");
+			return 0;
+		}
+	}
+	uint32_t period = panel_period_us(), te = panel_te_us();
+	say("panel: firmware INTF period %u us, TE %u us\n", period, te);
+	for (unsigned i = 0; i < board->backlight.mode_count; i++) {
+		const struct hakios_panel_mode *m = &board->backlight.modes[i];
+		if (panel_matches(period, m->hz) && (!te_io || panel_matches(te, m->hz))) {
+			if (original) {
+				return 0; /* ambiguous: no reliable way back */
+			}
+			original = m;
+		}
+	}
+	if (!original) {
+		say("panel: unknown firmware timing, no switch\n");
+		return 0;
+	}
+	if (target == original) {
+		say("panel: already at nominal %u Hz\n", hz);
+		return hz;
+	}
+	if (target->interval && !hakios_display_interval(0)) {
+		say("panel: expected firmware auto-refresh on every TE, no switch\n");
+		return original->hz;
+	}
+	/* Arm rollback before the first packet, including a partial sequence. */
+	panel_restore = original;
+	if (panel_write(target)) {
+		return hz;
+	}
+	say("panel: switch not confirmed, restoring %u Hz\n", original->hz);
+	if ((!target->interval || hakios_display_interval(1)) && panel_write(original)) {
+		panel_restore = NULL;
+		return original->hz;
+	}
+	say("panel: restore not confirmed\n");
+	return 0;
+}
+
+uint32_t hakios_panel_hz(void);
+uint32_t
+hakios_panel_hz(void)
+{
+	bl_choose();
+	return panel_rate;
 }
 
 /* ---- the light, followed ------------------------------------------------------------------------- */
@@ -742,7 +941,7 @@ hakios_backlight_init(void)
 	say("backlight: board %s, backend %s%s, level %u%s\n", profile.board, bl_backend_names[profile.backend],
 	    mode == 1 ? " (backlight=1: looking only)" : "", user_level, automatic ? ", automatic" : "");
 	if (profile.backend == BL_DCS) {
-		if (!dcs_start() || mode < 2) {
+		if ((!panel_rate && !dcs_start()) || mode < 2) {
 			profile.backend = BL_NONE;
 			return;
 		}
@@ -767,6 +966,18 @@ hakios_backlight_init(void)
 void
 hakios_backlight_quiesce(void)
 {
+	/* Other CPUs have stopped. Return the original timing before the loader
+	 * takes the framebuffer back, even on a panic or a partial switch. */
+	/* Some panels reset their refresh policy when brightness changes.
+	 * Check the actual cadence again before handing the display back. */
+	if (panel_rate) {
+		uint32_t period = panel_period_us();
+		say("panel: final INTF period %u us, TE %u us\n", period, panel_te_us());
+	}
+	if (panel_restore) {
+		bool ok = (!panel_restore->interval || hakios_display_interval(1)) && panel_write(panel_restore);
+		say("panel: loader timing %u Hz %s\n", panel_restore->hz, ok ? "restored" : "unconfirmed");
+	}
 	if (profile.backend != BL_DCS || profile.raw_restore == 0) {
 		return;
 	}

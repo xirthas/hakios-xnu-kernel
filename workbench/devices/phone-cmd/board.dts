@@ -15,6 +15,17 @@
 	// The panel's light (Documentation/backlight.md). A command-mode AMOLED panel whose brightness is MIPI DCS 0x51.
 	backlight {
 		type = "dcs";
+		// Synthetic commands for the controller model only.
+		mode@0 {
+			hz = <50>;
+			interval = <2>;
+			commands = "39 ab 32";
+		};
+		mode@1 {
+			hz = <100>;
+			interval = <1>;
+			commands = "15 ab 64";
+		};
 		panel-mode = "command";
 		min = <1>;                      // qcom,mdss-dsi-bl-min-level
 		max = <2047>;                   // qcom,mdss-dsi-bl-max-level

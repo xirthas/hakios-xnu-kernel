@@ -744,6 +744,20 @@ class Generate(Sandbox):
         self.board('\tthermal {\n\t};\n', '')
         self.assertNotIn('.thermal = {', boards.table_text(*boards.load()))
 
+    def test_panel_modes(self):
+        self.soc('dsi0 = <0xae94000>;', 'dsi0 = <0xae94000>; intf1 = <0xae6b800>;')
+        self.board('features = "cpufreq-epss";', 'features = "cpufreq-epss", "display-scan";')
+        self.board('byte-order = "msb-first";', 'byte-order = "msb-first";\n'
+                   'mode@0 { hz = <50>; commands = "15 ab 00"; };\n'
+                   'mode@1 { hz = <100>; commands = "39 ab 01", "39 cd 02 03"; };')
+        self.assertIn('{ 0x39, 2, { 0xab, 0x01 } },', boards.table_text(*boards.load()))
+        self.board('hz = <50>;', 'hz = <50>; interval = <2>;')
+        self.assertIn('all intervals', self.problems())
+        self.board('39 ab 01', '15 ab')
+        self.assertIn('expected DCS type', self.problems())
+        self.board('hz = <100>', 'hz = <50>')
+        self.assertIn('distinct panel rates', self.problems())
+
     def test_dispcc_mapping_covers_all_registers(self):
         self.assertIn('.dispcc_size = 0x4000,', boards.table_text(*boards.load()))
         self.soc('dispcc-mdss-gdscr = <0x3000>;', 'dispcc-mdss-gdscr = <0x9000>;')

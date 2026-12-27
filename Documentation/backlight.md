@@ -41,6 +41,7 @@ values, and the slider follows the light when brightness is automatic.
 | --- | --- | --- |
 | `backlight=0/1/2` | 0 (`boot26.py`: 1) | 0 off; 1 read the DSI controller and log it, write nothing; 2 control the panel |
 | `bl_level=N` | 600 | Brightness at boot, 0 to 1000 |
+| `panel_hz=N` | 0 | Request a fixed command-mode panel timing at boot. Requires scan feedback and `backlight=2`. Zero keeps the firmware timing. |
 | `bl_auto=1` | 0 | Automatic brightness from boot |
 | `bl_backend=dcs/soft/none` | per board | Overrides the board profile |
 | `bl_dsi=0x...` | per board | Physical address of the DSI controller |
@@ -101,6 +102,30 @@ Linux `dispcc-*.c` and go in the SoC file's `clocks { }`.
 
 To try values before writing them down, pass the `bl_*` boot arguments. A board with no description at
 all gets the `soft` backend.
+
+### Fixed refresh rates
+
+Use `fb_scan=1 backlight=2 panel_hz=N` only with a board that lists the firmware
+and target modes under `backlight`. The driver selects the timing before scan
+calibration. The framebuffer uses the confirmed nominal rate in preference to
+`fb_hz`, which by itself only affects software timing.
+
+Each `mode@N` supplies `hz` and a list of independent low-power DCS writes on
+virtual channel 0. Start each hex string with the packet type (`15` for two
+payload bytes or `39` for 1–12), followed by the payload. Use modes with the
+same resolution, lane rate and PHY timings. No PLL changes are made.
+
+With `te-pin`, the driver also samples rising edges of the panel's TE signal
+through TLMM without reconfiguring the pin. The measured periods must identify
+one firmware mode within 5% before any switch. If the new timing cannot be
+confirmed, the driver attempts to restore the original mode. It also restores
+that mode when returning to the loader.
+
+For panels that follow the source, set `interval` on all modes (1 or 2, with
+the same product of rate and interval). This requires SDE auto-refresh on every
+TE at entry. During a transition to the slower mode, submit on every second TE
+for six target periods, then resume one transfer per TE before measuring.
+Omit this property to leave the auto-refresh register alone.
 
 ### The DCS path, step by step
 
