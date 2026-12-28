@@ -1461,6 +1461,14 @@ class Generate(Sandbox):
         soc, board, notes = devicetree.from_dts('/ { pinctrl@8800 { compatible = "qcom,pm7325-gpio"; reg = <0x8800>; gpio-controller; }; };')
         self.assertNotIn('pins', soc)
 
+    def test_pmic_fg_requires_explicit_charger_abi(self):
+        self.assertNotIn('.uefi_charger_pmic_fg', boards.platforms_text(*boards.load()))
+        self.board('fb-base = <0xe1000000>;', 'fb-base = <0xe1000000>;\n\t\tuefi-charger-pmic-fg;')
+        self.assertIn('requires uefi-charger', self.problems())
+        self.board('uefi-charger-pmic-fg;', 'uefi-charger;\n\t\tuefi-charger-pmic-fg;')
+        self.assertEqual(self.problems(), '')
+        self.assertIn('.uefi_charger_pmic_fg = 1', boards.platforms_text(*boards.load()))
+
     def test_the_loader_gets_its_platforms(self):
         (self.dir / 'devices/emu').mkdir()
         shutil.copy(self.dir / 'devices/phone/soc.dtsi', self.dir / 'devices/emu')

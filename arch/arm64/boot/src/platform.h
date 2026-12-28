@@ -12,6 +12,7 @@ struct platform {
 	uint64_t ufs;                    /* the UFS host controller's registers, 0 if the SoC file does not say */
 	int psci_hvc;                    /* the firmware's power interface is called with HVC, not SMC */
 	int log_other_cpu;               /* keep notes in the log partition while a kernel starts on another core */
+	int uefi_charger_pmic_fg;        /* ChargerEx without This, gauge via PmicFg */
 	int uefi_charger;                /* the firmware has Qualcomm's charger protocols: the battery is read through them */
 	int cores;                       /* at most this many processor cores, numbered from 0 ... */
 	int core_shift;                  /* ... in this bit of MPIDR: the phone numbers them in the second affinity field */

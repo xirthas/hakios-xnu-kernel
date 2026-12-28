@@ -140,12 +140,22 @@ typedef struct efi_gop {
  * Qualcomm's open ChargerEx protocol.  The protocol is implemented by the
  * stock ChargerExDxe of a phone's UEFI image (it was found in one) and is safe to use for
  * read-only charger/battery queries while boot services remain resident.
- */
+ * Some DXEs use the same GUID without This. Keep both signatures in the same slot.
+ * Trying the wrong one can write the result over the protocol table itself. */
 typedef struct efi_charger_ex {
 	uint64_t revision;
-	efi_status (EFIAPI *get_charger_presence)(struct efi_charger_ex *self, uint8_t *present);
-	efi_status (EFIAPI *get_battery_presence)(struct efi_charger_ex *self, uint8_t *present);
-	efi_status (EFIAPI *get_battery_voltage)(struct efi_charger_ex *self, uint32_t *millivolts);
+	union {
+		efi_status (EFIAPI *get_charger_presence)(struct efi_charger_ex *self, uint8_t *present);
+		efi_status (EFIAPI *get_charger_presence_no_this)(uint8_t *present);
+	};
+	union {
+		efi_status (EFIAPI *get_battery_presence)(struct efi_charger_ex *self, uint8_t *present);
+		efi_status (EFIAPI *get_battery_presence_no_this)(uint8_t *present);
+	};
+	union {
+		efi_status (EFIAPI *get_battery_voltage)(struct efi_charger_ex *self, uint32_t *millivolts);
+		efi_status (EFIAPI *get_battery_voltage_no_this)(uint32_t *millivolts);
+	};
 	efi_status (EFIAPI *is_offmode_charging)(struct efi_charger_ex *self, uint8_t *offmode);
 	efi_status (EFIAPI *is_power_ok)(struct efi_charger_ex *self, uint32_t type, void *info);
 } efi_charger_ex;
@@ -166,6 +176,17 @@ typedef struct efi_qcom_charger {
 	    uint8_t display);
 	efi_status (EFIAPI *take_action)(struct efi_qcom_charger *self, uint32_t action, const void *battery_status);
 } efi_qcom_charger;
+
+/* PmicFg 0x10018 exposes a read-only status call at byte offset 0x18. */
+#define QCOM_PMIC_FG_GUID { 0x9aed0312, 0x724a, 0x4209, { 0x86, 0x20, 0xf9, 0x3d, 0xe0, 0xbb, 0xd8, 0xfb } }
+typedef struct {
+	int32_t soc, current_ma, voltage_mv, temperature_c, ocv_mv;
+} efi_fg_battery;
+typedef struct {
+	uint64_t revision;
+	void *reserved[2];
+	efi_status (EFIAPI *get_battery_status)(uint32_t index, efi_fg_battery *status);
+} efi_pmic_fg;
 
 /* Block I/O + Partition Info (used to persist the log on the phone) */
 typedef struct {

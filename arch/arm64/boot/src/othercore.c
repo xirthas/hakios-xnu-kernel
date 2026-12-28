@@ -270,64 +270,6 @@ struct kernel_live {
 /* the geometry of the frame "oem screenshot" staged last, which "getvar screen" gives from then on (0: none staged) */
 static uint64_t shot_width, shot_height, shot_stride;
 
-/*
- * Battery state shared with XNU.  Qualcomm's charger firmware remains a UEFI
- * boot-service client on core 0 while XNU runs on another core.  The loader is
- * therefore the one safe place to call it; XNU only reads this cache.
- */
-#define LOADER_BATTERY_MAGIC            0x2154544142574452ULL /* "RDWBATT!" */
-#define LOADER_BATTERY_VERSION          1
-#define LOADER_BATTERY_VALID            (1u << 0)
-#define LOADER_BATTERY_PRESENT          (1u << 1)
-#define LOADER_BATTERY_CHARGER_PRESENT  (1u << 2)
-#define LOADER_BATTERY_VOLTAGE_VALID    (1u << 3)
-#define LOADER_BATTERY_CHARGING         (1u << 4)
-#define LOADER_BATTERY_SOC_ESTIMATED    (1u << 5)
-
-struct loader_battery {
-	uint64_t magic;
-	uint32_t version, size;
-	volatile uint32_t sequence;
-	uint32_t flags;
-	int32_t soc_percent;
-	int32_t voltage_mv;
-	int32_t current_ma;
-	int32_t temperature_c;
-	uint32_t charger_action;
-	uint32_t polls;
-	uint32_t failures;
-	uint32_t reserved;
-};
-
-/*
- * Layout returned by QcomChargerDxeLA's GetChargingAction, word offsets confirmed by dumping the
- * raw buffer on this phone: [2] state of charge, [3] charge current (signed mA), [4] battery
- * voltage (mV), [5] temperature (C). `rest` is oversized on purpose so a firmware that writes
- * more than the fields we name cannot smash the stack.
- */
-struct qcom_battery_status {
-	uint32_t status0, status1;
-	int32_t state_of_charge;
-	int32_t charge_current_ma;
-	int32_t battery_voltage_mv;
-	int32_t battery_temperature_c;
-	uint32_t rest[26];
-};
-
-static struct loader_battery charger_shared __attribute__((aligned(0x2000))) = {
-	.magic = LOADER_BATTERY_MAGIC,
-	.version = LOADER_BATTERY_VERSION,
-	.size = sizeof(struct loader_battery),
-	.soc_percent = -1,
-	.voltage_mv = -1,
-	.current_ma = 0,
-	.temperature_c = -273,
-	.charger_action = 0xffffffffu,
-};
-static efi_charger_ex *CHARGER_EX;
-static efi_qcom_charger *QCOM_CHARGER;
-static int charger_enabled;
-
 /* The screen recording the last kernel left in memory, if it made one ("oem recording" stages it). */
 static const char *recording_data;
 static uint64_t recording_len;
