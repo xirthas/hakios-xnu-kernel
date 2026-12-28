@@ -571,6 +571,20 @@ class Check(Sandbox):
         path.write_text(listed + sensor)
         self.assertIn('.slpi = { .memory = 0x90000000, .memory_size = 0x01000000 },',
                       boards.table_text(*boards.load()))
+        rpc = sensor.replace('slpi {', 'slpi {\n\t\tfastrpc-stream = <0x123>;\n\t\tfastrpc-iova = <0x60000000>;')
+        path.write_text(listed + rpc)
+        self.assertIn('FastRPC needs the apps SMMU', self.problems())
+        self.soc('\tthermal {', '\tsmmu {\n\t\tapps = <0x15000000>;\n\t};\n\tthermal {')
+        self.assertIn('.fastrpc_stream = 0x123, .fastrpc_iova = 0x60000000', boards.table_text(*boards.load()))
+        limited = rpc.replace('slpi {', 'slpi {\n\t\tstream-mask = <0x5>;')
+        path.write_text(listed + limited)
+        self.assertIn('.stream_mask = 0x5', boards.table_text(*boards.load()))
+        path.write_text(listed + limited.replace('<0x5>', '<0x80>'))
+        self.assertIn('stream-mask must select', self.problems())
+        for invalid in ('0x60001000', '0x7fe00000', '0xffe00000'):
+            path.write_text(listed + rpc.replace('0x60000000', invalid))
+            self.assertIn('fastrpc-iova must fit', self.problems())
+        path.write_text(listed + sensor)
         self.board('"adsp", "slpi"', '"slpi"')
         self.assertIn('slpi requires adsp', self.problems())
 

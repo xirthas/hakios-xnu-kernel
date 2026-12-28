@@ -1,7 +1,7 @@
 /*
  * The phone's sensors, from Qualcomm's sensor hub (SSC, "Snapdragon Sensor Core"): boot-arg sensors=1, with the
  * audio DSP up (adsp=1). QMI service 400 lives on its router or on a separate sensor DSP (slpi=1).
- * Reading the registry via board/fastrpc.c currently works only in the audio DSP domain.
+ * The FastRPC listener must use the same DSP as the SSC router to supply its registry.
  *
  * On this phone (redwood) the accelerometer and gyroscope (Bosch BMI3x0), the magnetometer and the rest hang on a bus
  * of the DSP's own; the application processor reaches them only through the hub, as Android does (sensors.ssc.so).
@@ -28,6 +28,7 @@
  * Nothing here is in floating point (the kernel is built without it): rates go out as their IEEE bits, values are
  * kept as their bits (sys/board/motion.h), and printed through integers.
  */
+#include "board.h"
 #include <kern/clock.h>
 #include <kern/kalloc.h>
 #include <kern/locks.h>
@@ -85,6 +86,7 @@ static const struct {
 /* what streams: the sensors' users say (kern.hakios.sensors_wanted); the orientation and the brightness at the start */
 static volatile uint32_t wanted = 1u << HAKIOS_MOTION_ACCEL | 1u << HAKIOS_MOTION_LIGHT | 1u << HAKIOS_MOTION_STEPS |
     1u << HAKIOS_MOTION_PICKUP;
+static uint32_t stream_mask = ~0u;
 static uint32_t active;                 /* what streams now (follow_wanted()); a single-shot sensor's bit is cleared when it fires */
 static uint32_t single_shot;            /* the sensors whose stream type (attribute 16) is 2: one event, then off */
 
@@ -898,7 +900,9 @@ follow_wanted(uint32_t *now_active)
 {
 	uint32_t *active_bits = now_active;
 
-	uint32_t want = wanted;
+	/* Some sensor firmware crashes on a subscription even when discovery
+	 * works. Apply the board limit to both defaults and user requests. */
+	uint32_t want = wanted & stream_mask;
 
 	for (unsigned s = 0; s < HAKIOS_MOTION_SENSORS; s++) {
 		bool on = (*active_bits >> s) & 1, should = ((want >> s) & 1) && ssc.sensor[s].found;
@@ -995,6 +999,10 @@ hakios_ssc_dsp_up(const struct hakios_qrtr_ops *transport)
 	}
 	if (transport == NULL || ssc.runs) {
 		return;
+	}
+	if (hakios_board_has(HAKIOS_HAS_SLPI) && hakios_board()->slpi.stream_mask) {
+		stream_mask = hakios_board()->slpi.stream_mask;
+		tell("ssc: subscriptions limited to mask %#x by the board\n", stream_mask);
 	}
 	ssc.transport = transport;
 	ssc.port = transport->open(ssc_receive, ssc_server, NULL);

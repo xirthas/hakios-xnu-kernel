@@ -2,8 +2,7 @@
  * A separate sensors low-power island (SLPI). Qualcomm's DSPS host has
  * its own private SMEM partition and PAS ID. Build the common steps in
  * a second translation unit so the two link threads never share queues.
- * Only the IPCRTR channel belongs here until the sensor client can use
- * this remote's own FastRPC domain.
+ * IPCRTR and FastRPC must both reach the same sensor host.
  */
 #define HAKIOS_SLPI 1
 #define DSP_NAME "slpi"
@@ -72,8 +71,8 @@ hakios_slpi_start(void)
 	}
 	lck_mtx_unlock(&qrtr_lock);
 	tell("slpi: SLPI UP AND LINKED, node %u, %u services\n", qrtr_peer, services);
-	/* sensors=1 may query SSC here. The ADSP's memory translations
-	 * cannot serve a separate SLPI FastRPC domain. */
+	/* The sensor domain needs its registry before SSC can find the chips. */
+	if (b->slpi.fastrpc_stream) hakios_fastrpc_dsp_up(&sensor_link);
 	hakios_ssc_dsp_up(&qrtr_ops);
 	lck_mtx_unlock(&lifecycle);
 }
@@ -85,6 +84,7 @@ hakios_slpi_stop(void)
 	stopping = true;
 	if (dsp_started) {
 		hakios_ssc_dsp_down();
+		hakios_fastrpc_dsp_down();
 		bool down = dsp_shutdown("the run is about to end");
 		tell("slpi: stop ack %u, PAS shutdown %s\n", stopped_by_its_word, down ? "ok" : "FAILED");
 	}

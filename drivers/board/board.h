@@ -375,6 +375,9 @@ struct hakios_board {
 	/* Separate sensor DSP. Firmware lives beside adsp.mdt. */
 	struct {
 		uint32_t memory, memory_size;
+		/* First sensor-domain FastRPC session (exact SID and DMA pool base). */
+		uint32_t fastrpc_stream, fastrpc_iova;
+		uint32_t stream_mask;           /* HAKIOS_MOTION_* bits, zero leaves all available */
 	} slpi;
 
 	/* the microphones' codec (board: mic { }) */

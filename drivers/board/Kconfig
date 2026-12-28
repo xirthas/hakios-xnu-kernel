@@ -237,7 +237,7 @@ config AUDIO_DSP
 	  battery manager's details (board/adsp.c with board/sound.c and board/mic.c, adsp=1); with sensors=1 the
 	  sensor hub on the same DSP, its registry served over FastRPC: the motion, light and proximity sensors, steps
 	  (board/ssc.c, board/fastrpc.c). On boards with a separate SLPI, adsp=1 slpi=1 starts its own
-	  sensor router after ADSP handover. Only the ADSP domain currently supports FastRPC.
+	  sensor router after ADSP handover. Its FastRPC session requires a stream and DMA base.
 
 config MODEM_SM7325
 	bool "SM7325's modem: started, its file systems, the SIM, data through the IPA"

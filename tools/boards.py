@@ -164,7 +164,8 @@ BOARD_SCHEMA = {
                 'sound_pins': ([int], True), 'sound_function': (int, True), 'tdm': (int, False)},
     'buttons': {'pon': (int, True), 'volume_up': (int, True), 'pon_name': (str, False), 'volume_up_name': (str, False)},
     'rtc': {'peripheral': (int, True), 'name': (str, False)},
-    'slpi': {'memory': (int, True), 'memory_size': (int, True)},
+    'slpi': {'memory': (int, True), 'memory_size': (int, True),
+             'fastrpc_stream': (int, False), 'fastrpc_iova': (int, False), 'stream_mask': (int, False)},
     'adsp': {'firmware': (str, True), 'memory': (int, True), 'memory_size': (int, True),
              'charge_counter_divisor': (int, False), 'gpr': (bool, False),
              'batt_temp_property': (int, False), 'positive_charging': (bool, False)},
@@ -890,6 +891,15 @@ def load(problems=None):
         adsp = data.get('adsp')
         slpi = data.get('slpi')
         if slpi:
+            if 'stream_mask' in slpi and not 0 < slpi['stream_mask'] <= 0x7f:
+                problems.add(f'{rel} [slpi]', 'stream-mask must select supported SSC sensors (bits 0..6)')
+            if 'fastrpc_stream' in slpi or 'fastrpc_iova' in slpi:
+                base = slpi.get('fastrpc_iova', 0)
+                if not soc.get('smmu', {}).get('apps') or not 0 < slpi.get('fastrpc_stream', 0) <= 0x7fff:
+                    problems.add(f'{rel} [slpi]', 'FastRPC needs the apps SMMU and an exact 15-bit fastrpc-stream')
+                # Two 2 MiB leaf tables under one 1 GiB parent.
+                if not 0 < base <= 0xffc00000 or base & 0x1fffff or (base & 0x3fffffff) > 0x3fc00000:
+                    problems.add(f'{rel} [slpi]', 'fastrpc-iova must fit 4 MiB aligned to 2 MiB within one GiB')
             start, size = slpi['memory'], slpi['memory_size']
             if not start or not size or (start | size) & 0xfff or start + size > 0xfffff000:
                 problems.add(f'{rel} [slpi]', 'expected a nonempty page-aligned reservation below 4 GiB')
@@ -1291,7 +1301,11 @@ def table_text(socs, boards):
             out.append(f'\t\t.torch = {{ .flash = {torch["flash"]:#05x}, .temp_alarm = {torch["alarm"]:#05x}{levels} }},')
         slpi = board.get('slpi')
         if slpi:
-            out.append(f'\t\t.slpi = {{ .memory = {slpi["memory"]:#010x}, .memory_size = {slpi["memory_size"]:#010x} }},')
+            rpc = (f', .fastrpc_stream = {slpi["fastrpc_stream"]:#x}, .fastrpc_iova = {slpi["fastrpc_iova"]:#010x}'
+                   if 'fastrpc_stream' in slpi else '')
+            if 'stream_mask' in slpi:
+                rpc += f', .stream_mask = {slpi["stream_mask"]:#x}'
+            out.append(f'\t\t.slpi = {{ .memory = {slpi["memory"]:#010x}, .memory_size = {slpi["memory_size"]:#010x}{rpc} }},')
         adsp = board.get('adsp')
         if adsp:
             options = ''.join(f'.{key} = {int(adsp[key])}, ' for key in

@@ -804,7 +804,7 @@ static uint32_t charge_counter_divisor = 1;     /* ... and what its battery mana
 static const uint8_t *
 root_file(const char *name, uint64_t *size)
 {
-	char path[64];
+	char path[256];  /* registry names include the full Android directory hierarchy */
 	vfs_context_t context = vfs_context_kernel();
 	vnode_t vnode = NULLVP;
 	struct vnode_attr attributes;
@@ -814,16 +814,24 @@ root_file(const char *name, uint64_t *size)
 	if (rootvnode == NULLVP) {
 		return NULL;
 	}
-	snprintf(path, sizeof(path), "/%s/%s", adsp_firmware, name);
+	if ((size_t)snprintf(path, sizeof(path), "/%s/%s", adsp_firmware, name) >= sizeof(path)) return NULL;
 	if (vnode_lookup(path, 0, &vnode, context) != 0) {
 		return NULL;
 	}
 	VATTR_INIT(&attributes);
 	VATTR_WANTED(&attributes, va_data_size);
-	if (vnode_getattr(vnode, &attributes, context) != 0 || attributes.va_data_size == 0 ||
+	if (vnode_getattr(vnode, &attributes, context) != 0 ||
 	    attributes.va_data_size > ADSP_MEMORY_SIZE) {
 		vnode_put(vnode);
 		return NULL;
+	}
+	/* An empty SSC marker is different from a missing file. Return an
+	 * owned byte for it, with logical length zero. Firmware stays nonempty. */
+	if (!attributes.va_data_size) {
+		bool marker = !strncmp(name, "sensors/", 8) && vnode_vtype(vnode) == VREG;
+		vnode_put(vnode);
+		*size = 0;
+		return marker ? kalloc_data(1, Z_WAITOK | Z_ZERO) : NULL;
 	}
 	data = kalloc_data(attributes.va_data_size, Z_WAITOK);
 	if (data == NULL) {
@@ -857,6 +865,10 @@ hakios_adsp_fw_file(const char *name, uint64_t *size)
 	 * (hakios_adsp_fw_free()). Then the root's, as on 16.5.
 	 */
 	uint64_t found = 0;
+	/* Hundreds of registry files would exhaust the small image cache.
+	 * On a mounted test root read them directly and release after close. */
+	const uint8_t *file = !strncmp(name, "sensors/", 8) ? root_file(name, size) : NULL;
+	if (file) return file;
 	const uint8_t *in_image = hakios_image_file("fw", name, &found, NULL);
 	uint8_t *copy;
 
@@ -873,7 +885,7 @@ hakios_adsp_fw_free(const uint8_t *data, uint64_t size)
 {
 	uint8_t *ours = __DECONST(uint8_t *, data);
 
-	kfree_data(ours, size);
+	kfree_data(ours, size ? size : 1);
 }
 
 #endif
@@ -1617,8 +1629,9 @@ struct glink_packet {
 enum {
 	CHANNEL_QRTR,
 #ifndef HAKIOS_SLPI
-	CHANNEL_APR, CHANNEL_PMIC, CHANNEL_FASTRPC,
+	CHANNEL_APR, CHANNEL_PMIC,
 #endif
+	CHANNEL_FASTRPC,
 	CHANNELS
 };
 
@@ -1662,9 +1675,9 @@ static struct {
 		[CHANNEL_APR] = { .name = "apr_audio_svc", .ours = 2, .intents = { { 0x200, 8 }, { 0x1000, 4 }, { 0x2000, 2 } } },
 		/* the battery manager's (battmgr below): answers of a few dozen bytes, a name of 128 */
 		[CHANNEL_PMIC] = { .name = "PMIC_RTR_ADSP_APPS", .ours = 3, .intents = { { 0x200, 6 }, { 0x1000, 2 }, { 0, 0 } } },
+#endif
 		/* FastRPC's (board/fastrpc.c): its answers are 16 bytes each, a context and a value */
 		[CHANNEL_FASTRPC] = { .name = "fastrpcglink-apps-dsp", .ours = 4, .intents = { { 0x40, 16 }, { 0x200, 2 }, { 0, 0 } } },
-#endif
 	},
 };
 
@@ -2482,22 +2495,28 @@ hakios_adsp_qrtr(void)
 	return glink.channel[CHANNEL_QRTR].open ? &qrtr_ops : NULL;
 }
 
+#endif
+
 /* FastRPC's channel, for board/fastrpc.c: whether it is open both ways, and one message on it (may sleep). */
-bool
-hakios_adsp_fastrpc_open(void)
+static bool
+fastrpc_open(void)
 {
 	return glink.up && glink.channel[CHANNEL_FASTRPC].open;
 }
 
-int
-hakios_adsp_fastrpc_send(const void *message, uint32_t length)
+static int
+fastrpc_send(const void *message, uint32_t length)
 {
-	if (!hakios_adsp_fastrpc_open()) {
+	if (!fastrpc_open()) {
 		return ENXIO;
 	}
 	return glink_send(&glink.channel[CHANNEL_FASTRPC], message, length);
 }
 
+/* The sensor host supplies both operations so calls cannot cross DSP links. */
+static const struct hakios_fastrpc_link sensor_link = { fastrpc_open, fastrpc_send };
+
+#ifndef HAKIOS_SLPI
 /* ---- APR: the audio services' protocol, on the channel apr_audio_svc ------------------------------------- */
 
 /*
@@ -3034,11 +3053,14 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 				lck_mtx_lock(&qrtr_calling);
 				qrtr_input(packet->data, packet->length);
 				lck_mtx_unlock(&qrtr_calling);
+			} else if (from == CHANNEL_FASTRPC) {
+#ifndef HAKIOS_SLPI
+				if (!hakios_board_has(HAKIOS_HAS_SLPI))
+#endif
+					hakios_fastrpc_input(packet->data, packet->length);
 #ifndef HAKIOS_SLPI
 			} else if (from == CHANNEL_PMIC) {
 				battmgr_input(packet->data, packet->length);
-			} else if (from == CHANNEL_FASTRPC) {
-				hakios_fastrpc_input(packet->data, packet->length);
 			} else {
 				apr_input(packet->data, packet->length);
 #endif
@@ -3296,8 +3318,10 @@ hakios_adsp_stop(void)
 {
 	hakios_slpi_stop();
 	battmgr_stop();
-	if (!hakios_board_has(HAKIOS_HAS_SLPI)) hakios_ssc_dsp_down();
-	hakios_fastrpc_dsp_down();             /* (and the sensors' domain no longer served) */
+	if (!hakios_board_has(HAKIOS_HAS_SLPI)) {
+		hakios_ssc_dsp_down();
+		hakios_fastrpc_dsp_down();
+	}
 	hakios_sound_dsp_down();               /* the amplifiers, the stream and the port first, while the DSP still listens */
 	hakios_mic_dsp_down();                 /* ... and the microphones' path: its stream, its votes and clocks, the codec */
 	lck_mtx_lock(&dsp_lock);
@@ -3384,7 +3408,7 @@ whole_thread(__unused void *parameter, __unused wait_result_t result)
 				}
 			}
 		} else {
-			hakios_fastrpc_dsp_up();
+			hakios_fastrpc_dsp_up(&sensor_link);
 			hakios_ssc_dsp_up(&qrtr_ops);
 		}
 	} else {

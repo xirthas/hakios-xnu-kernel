@@ -102,7 +102,8 @@ void hakios_mic_dsp_down(void) { }
 struct hakios_qrtr_ops;
 void hakios_ssc_dsp_up(const struct hakios_qrtr_ops *transport __unused) { }
 void hakios_ssc_dsp_down(void) { }
-void hakios_fastrpc_dsp_up(void) { }
+struct hakios_fastrpc_link;
+void hakios_fastrpc_dsp_up(const struct hakios_fastrpc_link *link __unused) { }
 void hakios_fastrpc_dsp_down(void) { }
 void hakios_fastrpc_input(const uint8_t *data __unused, uint32_t length __unused) { }
 void hakios_slpi_start(void) { }

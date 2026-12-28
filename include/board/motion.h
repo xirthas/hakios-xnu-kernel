@@ -1,7 +1,7 @@
 /*
  * The phone's sensors -- accelerometer, gyroscope, magnetometer, ambient light, proximity, and the hub's step counter
  * and pick-up gesture -- as the kernel has them
- * from Qualcomm's sensor hub (SSC) on the audio DSP (board/ssc.c, boot-arg sensors=1 with adsp=1).
+ * from Qualcomm's sensor hub (SSC) on ADSP or SLPI (board/ssc.c, boot-arg sensors=1 with adsp=1).
  *
  * The values are the hub's, in Android's frame of the device (x to the right of the screen held upright, y up along
  * it, z out of the screen) and Android's units: the acceleration in m/s^2 (gravity included: flat on its back the
@@ -72,17 +72,18 @@ struct hakios_motion_ring {
 
 #ifdef KERNEL
 struct hakios_qrtr_ops;
-/* The audio DSP is up and linked: with boot-arg sensors=1, the sensors are asked for over its router. */
+/* The sensor host is up and linked: with boot-arg sensors=1, the sensors are asked for over its router. */
 void hakios_ssc_dsp_up(const struct hakios_qrtr_ops *transport);
 /* Before the DSP goes: the streams stopped and the port given back. */
 void hakios_ssc_dsp_down(void);
-/* The sensors' domain on the audio DSP served its files over FastRPC (board/fastrpc.c, boot-arg sensors=1). */
-void hakios_fastrpc_dsp_up(void);
+/* The sensors' domain on ADSP or SLPI served its files over FastRPC (board/fastrpc.c, boot-arg sensors=1). */
+struct hakios_fastrpc_link {
+	bool (*open)(void);
+	int (*send)(const void *, uint32_t);
+};
+void hakios_fastrpc_dsp_up(const struct hakios_fastrpc_link *link);
 void hakios_fastrpc_dsp_down(void);
 void hakios_fastrpc_input(const uint8_t *data, uint32_t length);        /* a message on its channel (the link's thread) */
-/* Its channel, "fastrpcglink-apps-dsp" (board/adsp.c). */
-bool hakios_adsp_fastrpc_open(void);
-int hakios_adsp_fastrpc_send(const void *message, uint32_t length);
 #endif
 
 #endif /* _SYS_HAKIOS_MOTION_H_ */

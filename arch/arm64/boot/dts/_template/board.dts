@@ -237,6 +237,9 @@
 	// For "slpi", only for a separate sensor DSP on SMEM host 3,
 	// SMP2P 481/430 and IPCC client 4. Put slpi.mdt and slpi.bNN beside ADSP.
 	// slpi {
+		// stream-mask = <0x7f>;         // optional: limit subscriptions without hiding discovery (board/motion.h)
+		// fastrpc-stream = <0x123>;     // optional pair: exact SID of the first sensorspd session
+		// fastrpc-iova = <0x60000000>;  // its 2 MiB aligned DMA base, with 4 MiB available
 		// memory = <0x90000000>;       // remoteproc-slpi memory-region
 		// memory-size = <0x01000000>;
 	// };

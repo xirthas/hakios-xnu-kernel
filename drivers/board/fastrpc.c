@@ -1,9 +1,9 @@
 /*
- * FastRPC with the audio DSP's sensors domain: what Android's sscrpcd ("sscrpcd sensorspd") does, so that the sensor
+ * FastRPC with the sensors domain on ADSP or SLPI: what Android's sscrpcd ("sscrpcd sensorspd") does, so that the sensor
  * hub (board/ssc.c) has its registry and finds its sensors.
  * Boot-arg sensors=1 (with adsp=1): the domain served, and with it the hub's registry and its chips' configuration.
  *
- * The hub runs in a protection domain of its own on the audio DSP ("sensorspd", static: the DSP starts it). What it
+ * The hub runs in a protection domain of its own on the DSP ("sensorspd", static: the DSP starts it). What it
  * knows of the phone's sensors -- which chip on which bus, its axes, its calibration -- it reads at start from files
  * of Android's: its registry (/mnt/vendor/persist/sensors/registry/registry/), the chips' configuration (/vendor/etc/
  * sensors/config/*.json, sns_reg_config) and the board's (/sys/devices/soc0/). It reads them through the application
@@ -14,7 +14,7 @@
  * "fastrpcglink-apps-dsp", which the DSP opens: a call is a 40-byte message {process, thread, context, handle,
  * scalars, the address and size of its arguments}; the context's low bits say the domain (2: sensors); the answer is
  * 16 bytes {context, value}. The arguments lie in memory of ours that the DSP reads and writes through the SMMU
- * (stream 0x1803: dt qcom,msm_fastrpc_compute_cb10 iommus, Linux's compute-cb@3), at an address whose bits 32 up are
+ * (the first non-secure session of that domain), at an address whose bits 32 up are
  * that stream's low bits: a table of each argument's place and length, then the arguments, 128-aligned.
  *
  * What we say, in order (hexagonrpcd's rpcd.c and listener.c):
@@ -30,6 +30,7 @@
  *
  * One thread does all of it; one call is outstanding at a time.
  */
+#include "board.h"
 #include <kern/clock.h>
 #include <kern/kalloc.h>
 #include <kern/locks.h>
@@ -152,9 +153,11 @@ put(struct block *b, uint32_t offset, uint32_t value)
 #define SMMU_FSR_ALL            0xc00001fe
 #define PTE                     (3ull | 1ull << 6 | 2ull << 8 | 1ull << 10 | 1ull << 11)       /* as board/sound.c's */
 
-#define FRPC_STREAM             0x1803
-#define FRPC_STREAM_BITS        (3ull << 32)    /* the stream's low bits (0x1803 & 0xf), where the DSP takes them from */
-#define FRPC_ADDRESSES          0x40000000ull   /* where our memory is in the stream's space */
+/* Keep the original integrated ADSP mapping. A separate sensor host
+ * supplies its own SID and DMA pool from the first FastRPC session. */
+static uint32_t stream_id = 0x1803;
+static uint64_t iova = 0x40000000ull;
+static const struct hakios_fastrpc_link *transport;
 #define POOL_PAGES              1024            /* 4 MB: the calls' arguments, and what the DSP asks for */
 #define CALL_BYTES              (512 * 1024)    /* the first of it: one call's arguments at a time */
 
@@ -190,9 +193,9 @@ space_find(void)
 
 		if (smr >> 31) {
 			used[s2cr & 0xff] = true;
-			if (((stream ^ FRPC_STREAM) & ~mask) == 0) {
+			if (((stream ^ stream_id) & ~mask) == 0) {
 				tell("fastrpc: match register %u covers stream %#x already (stream %#x mask %#x, s2cr %#x): it is "
-				    "somebody's, and is left alone\n", n, FRPC_STREAM, stream, mask, s2cr);
+				    "somebody's, and is left alone\n", n, stream_id, stream, mask, s2cr);
 				return false;
 			}
 		} else if (space.match == ~0u) {
@@ -231,11 +234,11 @@ space_on(void)
 	}
 	root = (uint64_t *)space.tables;
 	second = (uint64_t *)(space.tables + 4096);
-	root[FRPC_ADDRESSES >> 30 & 0x1ff] = kvtophys((vm_offset_t)second) | 3;
+	root[iova >> 30 & 0x1ff] = kvtophys((vm_offset_t)second) | 3;
 	for (uint32_t t = 0; t < thirds; t++) {
 		uint64_t *third = (uint64_t *)(space.tables + (2 + t) * 4096);
 
-		second[((FRPC_ADDRESSES >> 21) & 0x1ff) + t] = kvtophys((vm_offset_t)third) | 3;
+		second[((iova >> 21) & 0x1ff) + t] = kvtophys((vm_offset_t)third) | 3;
 		for (unsigned page = 0; page < 512; page++) {
 			third[page] = kvtophys(pool + 4096 * (512 * t + page)) | PTE;
 		}
@@ -269,15 +272,15 @@ space_on(void)
 	put(&apps_smmu_context, SMMU_CB_SCTLR, SMMU_SCTLR_ON);
 	space.on = true;
 	put(&apps_smmu, s2cr, space.context);
-	put(&apps_smmu, smr, 1u << 31 | FRPC_STREAM);
-	if (get(&apps_smmu, smr) != (1u << 31 | FRPC_STREAM) || (get(&apps_smmu, s2cr) & 0x300ff) != space.context ||
+	put(&apps_smmu, smr, 1u << 31 | stream_id);
+	if (get(&apps_smmu, smr) != (1u << 31 | stream_id) || (get(&apps_smmu, s2cr) & 0x300ff) != space.context ||
 	    !(get(&apps_smmu_context, SMMU_CB_SCTLR) & 1)) {
-		tell("fastrpc: THE SMMU DID NOT TAKE WHAT WAS WRITTEN: stream %#x is not going through context %u\n", FRPC_STREAM,
+		tell("fastrpc: THE SMMU DID NOT TAKE WHAT WAS WRITTEN: stream %#x is not going through context %u\n", stream_id,
 		    space.context);
 		return false;
 	}
 	tell("fastrpc: stream %#x goes through context %u of the SMMU (match register %u): %u KB of ours at %#llx for the DSP\n",
-	    FRPC_STREAM, space.context, space.match, POOL_PAGES * 4, FRPC_ADDRESSES);
+	    stream_id, space.context, space.match, POOL_PAGES * 4, iova);
 	return true;
 }
 
@@ -316,7 +319,7 @@ space_off(void)
 static uint64_t
 dsp_address(vm_offset_t at)
 {
-	return FRPC_STREAM_BITS | (FRPC_ADDRESSES + (at - pool));
+	return ((uint64_t)(stream_id & 0xf) << 32) | (iova + (at - pool));
 }
 
 static void
@@ -448,12 +451,18 @@ frpc_call(uint32_t handle, uint32_t scalars, struct frpc_arg *args, bool kernel,
 		.scalars = scalars, .address = dsp_address(pool), .size = (at + 4095) & ~(size_t)4095,
 	};
 	frpc.calls++;
-	error = hakios_adsp_fastrpc_send(&message, sizeof(message));
+	error = transport->send(&message, sizeof(message));
 	if (error != 0) {
 		return error;
 	}
-	while (!frpc.answered) {
-		if (!frpc.wanted || !hakios_adsp_fastrpc_open()) {
+	/* next2 waits for an incoming request. Setup calls should finish promptly. */
+	for (unsigned waited = 0; !frpc.answered; waited++) {
+		if (waited >= 5000 && !(handle == HANDLE_LISTENER && SCALARS_METHOD(scalars) == 4)) {
+			tell("fastrpc: timeout, handle %u scalars %#x\n", handle, scalars);
+			space_faults("waiting for reply");
+			return ETIMEDOUT;
+		}
+		if (!frpc.wanted || !transport->open()) {
 			return ECANCELED;
 		}
 		sleep_ms(1);
@@ -463,7 +472,10 @@ frpc_call(uint32_t handle, uint32_t scalars, struct frpc_arg *args, bool kernel,
 		uint64_t *remote = (uint64_t *)(base + 16 * i);
 
 		if (args[i].length != 0 && remote[0] != 0) {
-			memcpy(args[i].data, base + (remote[0] - dsp_address(pool)), args[i].length);
+			/* The DSP can update the descriptors. Never read beyond this call. */
+			uint64_t offset = remote[0] - dsp_address(pool);
+			if (offset > at || args[i].length > at - offset) return EINVAL;
+			memcpy(args[i].data, base + offset, args[i].length);
 		}
 	}
 	*value = frpc.answer;
@@ -475,6 +487,30 @@ frpc_call(uint32_t handle, uint32_t scalars, struct frpc_arg *args, bool kernel,
 #define FILES                   16
 static char *manifest;                  /* /fw/sensors/manifest: a path a line, relative to /fw/sensors/ */
 static uint64_t manifest_size;
+/* Optional little-endian seconds in manifest order. SSC compares vendor
+ * config mtimes with the versions in its registry. Returning zero for real
+ * files makes it rebuild every entry and try to write back on each boot. */
+static const uint8_t *mtimes;
+static uint64_t mtimes_size;
+
+static uint64_t
+file_mtime(const char *path)
+{
+	if (!mtimes || !manifest) return 0;
+	size_t length = strlen(path);
+	const char *line = manifest, *end = manifest + manifest_size;
+	for (uint64_t i = 0; line < end && i < mtimes_size / 8; i++) {
+		const char *nl = memchr(line, '\n', (size_t)(end - line));
+		if (!nl) break;
+		if ((size_t)(nl - line) == length && !memcmp(line, path, length)) {
+			uint64_t stamp;
+			memcpy(&stamp, mtimes + 8 * i, sizeof(stamp));
+			return stamp;
+		}
+		line = nl + 1;
+	}
+	return 0;
+}
 
 static struct {
 	bool used, dir;
@@ -498,6 +534,11 @@ our_path(const char *theirs, char *ours, size_t room)
 		snprintf(ours, room, "%s", p + 7);
 	} else {
 		snprintf(ours, room, "%s", p);
+	}
+	/* SSC builds this sibling path relative to its output directory.
+	 * Resolve only the known registry alias, never pass ".." to VFS. */
+	if (!strcmp(ours, "mnt/vendor/persist/sensors/registry/registry/../sns_reg_version")) {
+		strlcpy(ours, "mnt/vendor/persist/sensors/registry/sns_reg_version", room);
 	}
 	return strnstr(ours, "..", room) == NULL;
 }
@@ -668,8 +709,8 @@ apps_std(uint32_t method, const struct buffers *in, uint8_t **out, const uint32_
 		}
 		opens++;
 		if (mode[0] == 'w' || mode[0] == 'a' || strchr(mode, '+') != NULL) {
-			refusals++;
-			tell("fastrpc: the DSP opens \"%s\" to write (\"%s\"): refused, files are read only here\n", theirs, mode);
+			/* Firmware retries read-only failures. Bound the loader log. */
+			if (refusals++ < 4) tell("fastrpc: the DSP opens \"%s\" to write (\"%s\"): refused, files are read only here\n", theirs, mode);
 			return AEE_EUNSUPPORTED;
 		}
 		if (theirs[0] != '/') {
@@ -690,6 +731,8 @@ apps_std(uint32_t method, const struct buffers *in, uint8_t **out, const uint32_
 			}
 			return AEE_EFAILED;
 		}
+		if (!strcmp(ours, "mnt/vendor/persist/sensors/registry/sns_reg_version"))
+			tell("fastrpc: opened registry version (%llu bytes)\n", files[slot].size);
 		files[slot].used = true;
 		files[slot].at = 0;
 		fd = (uint32_t)slot;
@@ -818,6 +861,8 @@ apps_std(uint32_t method, const struct buffers *in, uint8_t **out, const uint32_
 		mode_bits = 1;
 		memcpy(out[0] + 28, &mode_bits, 4);
 		memcpy(out[0] + 40, &size, 8);
+		uint64_t modified = file_mtime(ours);
+		memcpy(out[0] + 64, &modified, sizeof(modified));
 		return 0;
 	}
 	default:
@@ -989,17 +1034,19 @@ frpc_thread(__unused void *parameter, __unused wait_result_t result)
 	int error;
 	unsigned waited;
 
-	for (waited = 0; waited < 15000 && frpc.wanted && !hakios_adsp_fastrpc_open(); waited += 10) {
+	for (waited = 0; waited < 15000 && frpc.wanted && !transport->open(); waited += 10) {
 		sleep_ms(10);
 	}
-	if (!hakios_adsp_fastrpc_open()) {
+	if (!transport->open()) {
 		tell("fastrpc: the DSP's channel \"fastrpcglink-apps-dsp\" is not open: the sensors' domain is not served\n");
 		goto out;
 	}
 	manifest = (char *)(uintptr_t)hakios_adsp_fw_file("sensors/manifest", &manifest_size);
-	if (manifest == NULL) {
+	if (manifest == NULL || !manifest_size) {
 		tell("fastrpc: no /fw/sensors/manifest in the image: the sensors' domain has no files to read\n");
+		if (hakios_board_has(HAKIOS_HAS_SLPI)) goto out;
 	}
+	mtimes = hakios_adsp_fw_file("sensors/mtimes", &mtimes_size);
 	lck_mtx_lock(&hakios_smmu_lock);
 	if (kmem_alloc(kernel_map, &pool, POOL_PAGES * 4096, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 		pool = 0;
@@ -1073,6 +1120,8 @@ frpc_thread(__unused void *parameter, __unused wait_result_t result)
 		args[2] = (struct frpc_arg){ prim_out, sizeof(prim_out) };
 		args[3] = (struct frpc_arg){ in_packed, NEXT_IN };
 		error = frpc_call(HANDLE_LISTENER, SCALARS(4, 2, 2), args, false, &value);
+		/* Normal shutdown cancels next2 while it waits for a new request. */
+		if (error == ECANCELED && !frpc.wanted) break;
 		if (error != 0 || value != 0) {
 			tell("fastrpc: next2: %s (the DSP says %d): the sensors' domain is no longer served\n", error ? "NOT ANSWERED" : "refused",
 			    value);
@@ -1120,6 +1169,14 @@ out:
 	for (unsigned i = 0; i < FILES; i++) {
 		file_close(i);
 	}
+	if (mtimes) {
+		hakios_adsp_fw_free(mtimes, mtimes_size);
+		mtimes = NULL;
+	}
+	if (manifest) {
+		hakios_adsp_fw_free((const uint8_t *)manifest, manifest_size);
+		manifest = NULL;
+	}
 	for (unsigned i = 0; i < MAX_ARGS; i++) {
 		if (out[i] != NULL) {
 			kfree_data(out[i], 64 * 1024 + 264);
@@ -1136,7 +1193,7 @@ out:
 }
 
 void
-hakios_fastrpc_dsp_up(void)
+hakios_fastrpc_dsp_up(const struct hakios_fastrpc_link *link)
 {
 	uint32_t on = 0;
 	thread_t thread;
@@ -1144,6 +1201,14 @@ hakios_fastrpc_dsp_up(void)
 	if (!PE_parse_boot_argn("sensors", &on, sizeof(on)) || on == 0 || frpc.runs) {
 		return;
 	}
+	if (hakios_board_has(HAKIOS_HAS_SLPI)) {
+		const struct hakios_board *b = hakios_board();
+		if (!b->smmu.apps || !b->slpi.fastrpc_stream || !b->slpi.fastrpc_iova) return;
+		stream_id = b->slpi.fastrpc_stream;
+		iova = b->slpi.fastrpc_iova;
+		apps_smmu.phys = b->smmu.apps;
+	}
+	transport = link;
 	frpc.wanted = true;
 	frpc.runs = true;
 	if (kernel_thread_start(frpc_thread, NULL, &thread) != KERN_SUCCESS) {

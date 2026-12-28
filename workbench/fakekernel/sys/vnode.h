@@ -28,6 +28,9 @@ static inline int vnode_getattr(vnode_t vnode __unused, struct vnode_attr *attri
 {
 	return ENOENT;
 }
+/* No files are mounted in the model, including empty SSC markers. */
+enum vtype { VNON, VREG };
+static inline enum vtype vnode_vtype(vnode_t vnode __unused) { return VNON; }
 static inline int vnode_put(vnode_t vnode __unused) { return 0; }
 static inline int
 vn_rdwr(enum uio_rw rw __unused, vnode_t vnode __unused, caddr_t base __unused, int length __unused, off_t offset __unused,
