@@ -1394,6 +1394,16 @@ class Generate(Sandbox):
         path.write_text(listed + '/ {\n\ttorch {\n\t\tflash = <0x2ee>;\n\t\talarm = <0x20a>;\n\t};\n};\n')
         self.assertEqual(self.problems(), '')
         self.assertIn('.torch = { .flash = 0x2ee, .temp_alarm = 0x20a },', boards.table_text(*boards.load()))
+        default = path.read_text()
+        for bad in ('channel-mask = <0>;', 'channel-mask = <16>; max-ua = <25000>;', 'max-ua = <25000>;',
+                    'channel-mask = <1>; max-ua = <500000>;', 'channel-mask = <3>; max-ua = <40000>;'):
+            with self.subTest(bad=bad):
+                path.write_text(default.replace('alarm = <0x20a>;', 'alarm = <0x20a>; ' + bad))
+                self.assertIn('torch { }:', self.problems())
+        path.write_text(default.replace('alarm = <0x20a>;', 'alarm = <0x20a>; channel-mask = <5>; max-ua = <50000>;'))
+        self.assertEqual(self.problems(), '')
+        self.assertIn('.channel_mask = 0x05, .max_ua = 50000', boards.table_text(*boards.load()))
+        path.write_text(default)
         # the module's PMIC is found by its place in the tree; the alarm is that PMIC's, not another's
         soc, board, notes = devicetree.from_dts('''/ { soc { qcom,spmi@c440000 { compatible = "qcom,spmi-pmic-arb";
             qcom,pm8350@1 { compatible = "qcom,spmi-pmic"; reg = <1 0>;

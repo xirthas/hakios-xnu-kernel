@@ -138,7 +138,7 @@ BOARD_SCHEMA = {
                   'te_pin': (int, False),
                   'modes': ([{'hz': (int, True), 'interval': (int, False), 'commands': ([str], True)}], False)},
     'thermal': {'floor_mhz': ([int], False)},
-    'torch': {'flash': (int, True), 'alarm': (int, True)},
+    'torch': {'flash': (int, True), 'alarm': (int, True), 'channel_mask': (int, False), 'max_ua': (int, False)},
     'haptic': {'sda': (int, True), 'scl': (int, True), 'reset': (int, True), 'interrupt': (int, True),
                'f0_calibration': (int, False), 'keep_f0': (bool, False),
                'firmware': (str, False), 'loop_waveform': (int, False)},
@@ -854,6 +854,15 @@ def load(problems=None):
                 problems.add(f'{rel} [speaker]', 'addresses are the two amplifiers\' different I2C addresses, 0x08 to 0x77')
         torch = data.get('torch')
         if torch is not None:
+            # A switch's mask may include unpopulated LEDs. Use only measured torch
+            # channels and require their continuous current, never the flash rating.
+            if not 1 <= torch.get('channel_mask', 1) <= 15:
+                problems.add(f'{rel} [torch]', 'channel-mask selects one or more channels 0 through 3')
+            if ('channel_mask' in torch) != ('max_ua' in torch):
+                problems.add(f'{rel} [torch]', 'specify channel-mask and max-ua together')
+            current = torch.get('max_ua', 125000)
+            if not 12500 <= current <= 125000 or current % 12500:
+                problems.add(f'{rel} [torch]', 'max-ua per LED must be 12500..125000 in steps of 12500')
             for key in ('flash', 'alarm'):
                 if not 0 < torch[key] <= 0xfff or torch[key] & 0xff == 0:
                     problems.add(f'{rel} [torch]', f'{key} = {torch[key]:#x}: SPMI slave << 8 | the high byte of the '
@@ -1259,7 +1268,9 @@ def table_text(socs, boards):
                        f'.sound_function = {amps["sound_function"]}, .tdm = {amps.get("tdm", 0)} }},')
         torch = board.get('torch')
         if torch:
-            out.append(f'\t\t.torch = {{ .flash = {torch["flash"]:#05x}, .temp_alarm = {torch["alarm"]:#05x} }},')
+            levels = (f', .channel_mask = {torch["channel_mask"]:#04x}, .max_ua = {torch["max_ua"]}'
+                      if 'channel_mask' in torch else '')
+            out.append(f'\t\t.torch = {{ .flash = {torch["flash"]:#05x}, .temp_alarm = {torch["alarm"]:#05x}{levels} }},')
         adsp = board.get('adsp')
         if adsp:
             out.append(f'\t\t.adsp = {{ .firmware = {c_string(adsp["firmware"])}, .memory = {adsp["memory"]:#010x}, '
@@ -1700,7 +1711,7 @@ def new_board(name, soc_name, dts=None, panel=None, description=None, moved=Fals
     if 'flash' in torch and 'alarm' in torch:
         section(('The flashlight\'s part on the PMIC, for the feature "torch-pm8350c": the flash LED module and that',
                  "PMIC's temperature alarm, each as SPMI slave << 8 | the high byte of its registers."), 'torch',
-                [('flash', torch['flash']), ('alarm', torch['alarm'])])
+                [(key, torch[key]) for key in ('flash', 'alarm', 'channel_mask', 'max_ua') if key in torch])
     bt = board.get('bluetooth', {})
     if bt:
         section(('Bluetooth H4, feature "bluetooth-wcn-uart": only values the tree associates explicitly.',

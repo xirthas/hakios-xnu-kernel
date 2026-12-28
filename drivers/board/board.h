@@ -356,6 +356,8 @@ struct hakios_board {
 	struct {
 		uint16_t flash;                 /* the flash LED module */
 		uint16_t temp_alarm;            /* that PMIC's temperature alarm, which the driver watches while the light is on */
+		uint8_t channel_mask;           /* LEDs driven together, default channel 0 */
+		uint32_t max_ua;                /* Android torch current per channel, not flash current */
 	} torch;
 
 	/* the audio DSP (board: adsp { }) */

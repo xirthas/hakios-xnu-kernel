@@ -228,6 +228,8 @@
 	// temperature alarm, each as SPMI slave << 8 | the high byte of its registers.
 	// torch {
 		// flash = <0x2ee>;             // qcom,flash_led@ee00 (qcom,pm8350c-flash-led) under qcom,pm8350c@2
+		// channel-mask = <1>;         // optional pair: actual torch channels observed in Android
+		// max-ua = <125000>;          // per LED, in steps of 12500, never the flash rating
 		// alarm = <0x20a>;             // qcom,temp-alarm@a00 of the same PMIC
 	// };
 

@@ -30,7 +30,8 @@ extern char log_text[];
 #define REG_EN_LED      0x4e
 
 static struct spmi_peripheral flash_model, alarm_model;
-static unsigned forbidden_writes;       /* to a register that is not one of the six */
+static unsigned forbidden_writes;
+static bool paired, second_stuck;       /* the model's second LED is on channel 3 */
 static unsigned highest_target;         /* the highest current code ever written */
 static unsigned times_lit;              /* the channel switched on with the module enabled */
 static bool stuck;                      /* the module does not take what is written (a write that does not read back) */
@@ -41,7 +42,7 @@ static bool led_read_back_fails;        /* the channel switched on, and the read
 static bool
 is_lit(void)
 {
-	return (flash_model.reg[REG_MODULE_EN] & 0x80) && (flash_model.reg[REG_EN_LED] & 0x01);
+	return (flash_model.reg[REG_MODULE_EN] & 0x80) && (flash_model.reg[REG_EN_LED] & (paired ? 0x09 : 0x01));
 }
 
 static void
@@ -50,14 +51,14 @@ flash_written(struct spmi_peripheral *p, uint8_t reg, uint8_t value)
 	bool was = is_lit();
 
 	if (reg != REG_TIMER0 && reg != REG_ITARGET0 && reg != REG_MODULE_EN && reg != REG_IRES && reg != REG_STROBE0 &&
-	    reg != REG_EN_LED) {
+	    reg != REG_EN_LED && !(paired && (reg == REG_TIMER0 + 3 || reg == REG_ITARGET0 + 3 || reg == REG_STROBE0 + 3))) {
 		forbidden_writes++;
-		fprintf(stderr, "MODEL: a write to register 0x%02x of the flash module, which is not one of the six\n", reg);
+		fprintf(stderr, "MODEL: a write to register 0x%02x of the flash module, outside the selected channels\n", reg);
 	}
 	if (reg == REG_ITARGET0 && (value & 0x7fu) > highest_target) {
 		highest_target = value & 0x7f;
 	}
-	if (!stuck) {
+	if (!stuck && !(second_stuck && reg == REG_ITARGET0 + 3)) {
 		p->reg[reg] = value;
 	}
 	if (led_reads_otherwise && reg == REG_EN_LED) {
@@ -73,6 +74,9 @@ flash_written(struct spmi_peripheral *p, uint8_t reg, uint8_t value)
 		}
 		/* (channel 0 in 12.5 mA steps, at most Android's code 9: 125 mA) */
 		lit_too_bright |= (p->reg[REG_IRES] & 0x01) || (p->reg[REG_ITARGET0] & 0x7f) > 9;
+		if (paired) {
+			lit_too_bright |= (p->reg[REG_IRES] & 9) || p->reg[REG_ITARGET0] > 5 || p->reg[REG_ITARGET0 + 3] > 5;
+		}
 		p->reg[REG_RT_STS] |= 0x10;     /* ramped up */
 	} else {
 		p->reg[REG_RT_STS] &= (uint8_t)~0x10;
@@ -162,7 +166,7 @@ phone(const char *name)
 static void
 never(void)
 {
-	CHECK(forbidden_writes == 0, "%u writes to registers that are not the module's six", forbidden_writes);
+	CHECK(forbidden_writes == 0, "%u writes to registers outside the selected channels", forbidden_writes);
 	CHECK(highest_target <= 9, "a current code of %u, above Android's 9 (125 mA)", highest_target);
 	CHECK(!lit_too_bright, "lit with a resolution or a target that is not Android's");
 	CHECK(alarm_model.writes == 0, "%u writes to the temperature alarm", alarm_model.writes);
@@ -320,6 +324,93 @@ second_bus(void)
 	CHECK(spmi.past_the_table == 0, "%u reads of the first bus's part of the tables", spmi.past_the_table);
 	never();
 	dark_at_the_end();
+}
+
+/* Two LEDs controlled together, with a lower limit on each than on a single LED. */
+static void
+two_leds(void)
+{
+	static struct hakios_board other;
+
+	phone("phone-video");
+	other = *hakios_board();
+	other.torch.channel_mask = 0x09;
+	other.torch.max_ua = 75000;
+	found = &other;
+	paired = true;
+	flash_model.reg[REG_STROBE0 + 3] = 0x74;
+	flash_model.reg[REG_TIMER0 + 3] = 0x8f;
+	boot_args = "torch=3 torch_max_s=2";
+	hakios_torch_init();
+	WAIT_FOR(logged("THE LIGHT IS DARWIN'S"), 5000);
+	CHECK(logged("THE LIGHT IS DARWIN'S"), "registered");
+}
+
+static void
+paired_levels(void)
+{
+	two_leds();
+	ask_for(500);
+	WAIT_FOR(shown_level() == 500, 3000);
+	CHECK(lit_now() && spmi_get(&flash_model, REG_EN_LED) == 9 && spmi_get(&flash_model, REG_IRES) == 6,
+	    "both LEDs, other channels untouched");
+	CHECK(spmi_get(&flash_model, REG_STROBE0 + 3) == 0 && spmi_get(&flash_model, REG_TIMER0 + 3) == 0x0f,
+	    "both channels in software torch mode");
+	CHECK(spmi_get(&flash_model, REG_ITARGET0) == 2 && spmi_get(&flash_model, REG_ITARGET0 + 3) == 2, "37.5 mA each");
+	ask_for(2000);
+	WAIT_FOR(shown_level() == 1000, 3000);
+	CHECK(spmi_get(&flash_model, REG_ITARGET0) == 5 && spmi_get(&flash_model, REG_ITARGET0 + 3) == 5, "75 mA each");
+	ask_for(0);
+	WAIT_FOR(!lit_now() && shown_level() == 0, 3000);
+	CHECK(!lit_now() && spmi_get(&flash_model, REG_ITARGET0 + 3) == 0 && times_lit == 1, "both off");
+	never();
+	dark_at_the_end();
+}
+
+static void
+paired_failure(void)
+{
+	two_leds();
+	second_stuck = true;
+	ask_for(1000);
+	WAIT_FOR(logged("the light is given up on"), 3000);
+	CHECK(logged("a register that did not read back") && times_lit == 0 && !lit_now(), "neither LED enabled");
+	never();
+}
+
+static void
+paired_timeout(void)
+{
+	two_leds();
+	ask_for(333);
+	WAIT_FOR(lit_now(), 3000);
+	CHECK(lit_now(), "on");
+	WAIT_FOR(!lit_now() && shown_level() == 0, 4000);
+	CHECK(!lit_now() && logged("the limit: off") && spmi_get(&flash_model, REG_ITARGET0 + 3) == 0, "both off at limit");
+	never();
+	dark_at_the_end();
+}
+
+static void
+another_led_armed(void)
+{
+	phone("phone-video");
+	flash_model.reg[REG_EN_LED] = 2;
+	boot_args = "torch=2";
+	hakios_torch_init();
+	WAIT_FOR(logged("torch: done"), 3000);
+	CHECK(logged("not confirmed idle") && spmi.writes == 0, "do not power a channel left armed");
+}
+
+static void
+no_temperature_alarm(void)
+{
+	phone("phone-video");
+	alarm_model.silent = true;
+	boot_args = "torch=2";
+	hakios_torch_init();
+	WAIT_FOR(logged("torch: done"), 3000);
+	CHECK(logged("no temperature alarm") && spmi.writes == 0, "no light without a PMIC temperature reading");
 }
 
 /* torch=3: the level Darwin writes is the light, never above Android's current, and a read says what is lit */
@@ -606,6 +697,7 @@ no_battery_at_all(void)
 	WAIT_FOR(lit_now(), 3000);
 	CHECK(lit_now(), "lit: %s", log_text);
 	usleep(500 * 1000);                     /* (five looks at what would put it out) */
+	CHECK(logged("battery temperature unavailable") && !logged("-273 C"), "no fictitious reading");
 	CHECK(lit_now() && !logged("given up") && !logged("no longer reported"), "and stays lit: %s", log_text);
 	ask_for(0);
 	WAIT_FOR(!lit_now(), 3000);
@@ -845,7 +937,9 @@ main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "off_by_default", off_by_default }, { "look_only", look_only }, { "light_once", light_once }, { "another_chip", another_chip },
-		{ "for_darwin", for_darwin },
+		{ "for_darwin", for_darwin }, { "paired_levels", paired_levels }, { "paired_failure", paired_failure },
+		{ "paired_timeout", paired_timeout }, { "another_led_armed", another_led_armed },
+		{ "no_temperature_alarm", no_temperature_alarm },
 		{ "fault_while_lit", fault_while_lit }, { "module_fault", module_fault }, { "channel_fault", channel_fault },
 		{ "hotter_still", hotter_still }, { "supply_droops", supply_droops }, { "flags_not_readable", flags_not_readable },
 		{ "channel_changes_hands", channel_changes_hands }, { "pmic_hot", pmic_hot }, { "first_generation_alarm", first_generation_alarm },

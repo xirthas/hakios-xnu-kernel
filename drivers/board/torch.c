@@ -1,6 +1,8 @@
 /*
  * The flashlight: the flash LED module of a PM8350C ("qcom,pm8350c-flash-led", four channels), the
- * rear flash LED on its channel 0. Where the module and the PMIC's temperature alarm are on SPMI is
+ * rear flash LED on channel 0 by default. Some boards drive multiple LEDs at equal current.
+ * Use the channels active under Android, not the switch's mask of all possible LEDs.
+ * Where the module and the PMIC's temperature alarm are on SPMI is
  * the board's torch { }. The numbers below were found on the first phone, from Android's device tree, the vendor's
  * driver for it (drivers/leds/leds-qti-flash.c of the phone vendor's open kernel) and
  * what Android does when its own flashlight is switched on (its LED class devices read, nothing
@@ -37,7 +39,7 @@
  *              then off, every write read back
  *   torch=3    ... no light at the start; the light for Darwin until the run ends: /dev/hakios-torch
  *              takes a level of 0 to 1000 (a 32-bit number; thousandths of Android's current, 0
- *              off) and the module is set to it -- never above Android's 125 mA; a read gives
+ *              off) and the module is set to it, capped per LED at the board's current; a read gives
  *              what is lit now
  *
  * Limits, whatever asks: Android's current at most; with the boot-arg torch_max_s=N (1 to 3600),
@@ -219,15 +221,29 @@ spmi_read_once(const struct peripheral *p, uint8_t reg, uint8_t *bytes, uint32_t
 #define ALARM_SUBTYPE           0x05            /* 0x08: the first generation, 0x09 the second */
 #define ALARM_STATUS            0x08            /* the over-temperature stage: [1:0] (first generation) or [6:4] */
 
-#define ANDROID_TORCH_MA        125             /* led:torch_0 while Android's flashlight is on */
-#define IRES_UA                 12500           /* its resolution ("qcom,ires-ua") */
-#define ANDROID_ITARGET         9               /* round(125000 / 12500) - 1: the most ever written */
+#define IRES_UA                 12500           /* the resolution ("qcom,ires-ua") */
+#define MAX_UA                  125000          /* limit per LED on the original board */
+static uint8_t led_mask = 1;
+static uint32_t max_ua = MAX_UA;
 #define WARM_BATTERY_C          48              /* the light forbidden from here (Android: 48 C, thermal-normal.conf) */
 #define COOLED_BATTERY_C        46              /* ... until it is at this again (Android: 46 C) */
 
-static const uint8_t writable_regs[] = {
-	FLASH_SAFETY_TIMER0, FLASH_ITARGET0, FLASH_MODULE_EN, FLASH_IRESOLUTION, FLASH_STROBE_CTRL0, FLASH_EN_LED_CTRL,
-};
+/* Only the three shared registers and the selected LEDs' three private
+ * registers. The PM8350C has four consecutive bytes in each group. */
+static bool
+writable(uint8_t reg)
+{
+	if (reg == FLASH_MODULE_EN || reg == FLASH_IRESOLUTION || reg == FLASH_EN_LED_CTRL) {
+		return true;
+	}
+	for (unsigned i = 0; i < 4; i++) {
+		if ((led_mask & (1u << i)) && (reg == FLASH_SAFETY_TIMER0 + i ||
+		    reg == FLASH_ITARGET0 + i || reg == FLASH_STROBE_CTRL0 + i)) {
+			return true;
+		}
+	}
+	return false;
+}
 
 static void
 give_up(const char *why)
@@ -256,7 +272,7 @@ send(uint8_t reg, uint8_t value)
 }
 
 /*
- * One register of the flash module (and of the six above only) written and read back: false, and
+ * One register of the flash module (and of the list above only) written and read back: false, and
  * no more writing, if it cannot be or does not read back.
  */
 static bool
@@ -264,11 +280,7 @@ put(uint8_t reg, uint8_t value)
 {
 	const char *problem;
 	uint8_t back = 0xff;
-	bool allowed = false;
-
-	for (size_t i = 0; i < sizeof(writable_regs); i++) {
-		allowed |= writable_regs[i] == reg;
-	}
+	bool allowed = writable(reg);
 	if (broken || !allowed || !flash.writable || flash.write == 0 || flash.id == 0) {
 		give_up(allowed ? "a write that may not be made" : "a register that is not to be written");
 		return false;
@@ -438,11 +450,24 @@ too_warm(void)
 
 static bool configured, lit;
 
-/* Android's probe, once: channel 0 strobed by software, its safety timer off. */
+/* Set every selected channel before enabling any of them. A read-back
+ * failure on a later LED must not leave the first LED on by itself. */
+static bool
+put_leds(uint8_t base, uint8_t mask, uint8_t value)
+{
+	for (unsigned i = 0; i < 4; i++) {
+		if ((led_mask & (1u << i)) && !put_bits((uint8_t)(base + i), mask, value)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+/* Android's probe, once: software strobe, no flash timer in torch mode. */
 static bool
 configure(void)
 {
-	if (!configured && put_bits(FLASH_STROBE_CTRL0, 0x74, 0x00) && put_bits(FLASH_SAFETY_TIMER0, 0x80, 0x00)) {
+	if (!configured && put_leds(FLASH_STROBE_CTRL0, 0x74, 0x00) && put_leds(FLASH_SAFETY_TIMER0, 0x80, 0x00)) {
 		configured = true;
 	}
 	return configured;
@@ -452,22 +477,27 @@ configure(void)
 static bool
 light(uint32_t permille)
 {
-	uint32_t ua = ANDROID_TORCH_MA * 1000 * permille / 1000, code;
+	uint32_t ua = max_ua * MIN(permille, 1000u) / 1000, code;
+	uint8_t channels, module;
 	const char *why;
 
 	if (ua < IRES_UA) {
 		ua = IRES_UA;           /* (the driver's least: one step) */
 	}
 	code = (ua + IRES_UA / 2) / IRES_UA - 1;
-	if (code > ANDROID_ITARGET) {
-		code = ANDROID_ITARGET;
+	/* Enabling the module would also power a channel left armed by
+	 * another user. Refuse to take it over, even on a single-LED board. */
+	if (!lit && (!get(&flash, FLASH_MODULE_EN, &module) || !get(&flash, FLASH_EN_LED_CTRL, &channels) ||
+	    (module & 0x80) || (channels & 0x0f))) {
+		give_up("module or channels not confirmed idle");
+		return false;
 	}
 	if (!lit && (why = trouble()) != NULL) {
 		note("not lit: %s", why);
 		give_up("trouble before the light");
 		return false;
 	}
-	if (!configure() || !put_bits(FLASH_IRESOLUTION, 0x01, 0x00) || !put_bits(FLASH_ITARGET0, 0x7f, (uint8_t)code)) {
+	if (!configure() || !put_bits(FLASH_IRESOLUTION, led_mask, 0x00) || !put_leds(FLASH_ITARGET0, 0x7f, (uint8_t)code)) {
 		return false;
 	}
 	if (!lit) {
@@ -476,10 +506,11 @@ light(uint32_t permille)
 		 * it lit all the same, and whatever ends this (the service, the run's end) switches it off only if lit is set.
 		 */
 		lit = true;
-		if (!put(FLASH_MODULE_EN, 0x80) || !put_bits(FLASH_EN_LED_CTRL, 0x01, 0x01)) {
+		if (!put(FLASH_MODULE_EN, 0x80) || !put_bits(FLASH_EN_LED_CTRL, 0x0f, led_mask)) {
 			return false;
 		}
 	}
+	note("channel mask %#x, target %u (%u uA per LED)", led_mask, code, (code + 1) * IRES_UA);
 	return true;
 }
 
@@ -510,7 +541,7 @@ dark(void)
 		written = put_off(FLASH_EN_LED_CTRL) & written;
 		module = channels = 0xff;
 		off = get(&flash, FLASH_MODULE_EN, &module) && get(&flash, FLASH_EN_LED_CTRL, &channels) && (module & 0x80) == 0 &&
-		    (channels & 0x01) == 0;
+		    (channels & 0x0f) == 0;
 	}
 	if (!off) {
 		note("THE LIGHT IS NOT SEEN TO GO OUT after %d tries: enable 0x%02x, channels 0x%02x", DARK_TRIES, module, channels);
@@ -520,7 +551,7 @@ dark(void)
 		written = false;
 	}
 	broken = false;
-	ok = put_bits(FLASH_ITARGET0, 0x7f, 0x00) && put_bits(FLASH_SAFETY_TIMER0, 0x80, 0x00) && off && written;
+	ok = put_leds(FLASH_ITARGET0, 0x7f, 0x00) && put_leds(FLASH_SAFETY_TIMER0, 0x80, 0x00) && off && written;
 	broken = was_broken || !ok;
 	lit = lit && !off;
 	return ok;
@@ -601,8 +632,8 @@ serve(void)
 		say("torch: /dev/hakios-torch cannot be made\n");
 		return;
 	}
-	say("torch: THE LIGHT IS DARWIN'S (/dev/hakios-torch) from here on, until the run ends: at most Android's %u mA, %u s at a "
-	    "time (0: no limit)\n", ANDROID_TORCH_MA, max_secs);
+	say("torch: THE LIGHT IS DARWIN'S (/dev/hakios-torch) from here on, until the run ends: at most %u uA per LED, %u s at a "
+	    "time (0: no limit)\n", max_ua, max_secs);
 	while (!broken) {
 		uint32_t want = wanted;
 		uint64_t now = now_ms();
@@ -638,7 +669,15 @@ serve(void)
 				if (want == 0) {
 					note("off (Darwin asked for 0)");
 				} else {
-					note("ON (Darwin asked for %u of 1000; the battery %d C)", wanted, hakios_battery_temperature());
+					int temperature = hakios_battery_temperature();
+
+					/* A board without a battery service still has PMIC monitoring.
+					 * Do not present its missing-value sentinel as a measurement. */
+					if (temperature == -273) {
+						note("ON (Darwin asked for %u of 1000; battery temperature unavailable)", want);
+					} else {
+						note("ON (Darwin asked for %u of 1000; the battery %d C)", want, temperature);
+					}
 				}
 				applied = want;
 				shown = want;
@@ -725,6 +764,11 @@ torch_thread(__unused void *parameter, __unused wait_result_t result)
 	if (id[0] != 0x18 || id[1] != 0x07 || level < 2) {
 		goto out;
 	}
+	/* Do not light the LEDs if one of the required PMIC guards cannot be read. */
+	if (!alarm.found) {
+		say("torch: no temperature alarm reading: nothing written\n");
+		goto out;
+	}
 	if (!flash.writable) {
 		say("torch: the channel is not ours to write through: nothing written\n");
 		goto out;
@@ -739,8 +783,7 @@ torch_thread(__unused void *parameter, __unused wait_result_t result)
 
 		PE_parse_boot_argn("torch_secs", &secs, sizeof(secs));
 		secs = secs < 1 ? 1 : max_secs != 0 && secs > max_secs ? max_secs : secs > 120 ? 120 : secs;
-		say("torch: the light ON at Android's %u mA (ITARGET %u, 12.5 mA steps) for %u s\n", ANDROID_TORCH_MA, ANDROID_ITARGET,
-		    secs);
+		say("torch: the light ON at %u uA per LED for %u s\n", max_ua, secs);
 		if ((why = too_warm()) != NULL) {
 			note("not lit: %s", why);
 		} else if (light(1000)) {
@@ -750,8 +793,8 @@ torch_thread(__unused void *parameter, __unused wait_result_t result)
 			(void)get(&flash, FLASH_INT_RT_STS, &rt);
 			(void)get(&flash, FLASH_STATUS1, &s1);
 			(void)get(&flash, FLASH_STATUS2, &s2);
-			note("lit at Android's %u mA; 50 ms on: interrupt status %#x (%s), channels %#x, temperature and supply %#x",
-			    ANDROID_TORCH_MA, rt, (rt & 0x10) ? "ramped up" : "NOT ramped up", s1, s2);
+			note("lit at %u uA per LED; 50 ms on: interrupt status %#x (%s), channels %#x, temperature and supply %#x",
+			    max_ua, rt, (rt & 0x10) ? "ramped up" : "NOT ramped up", s1, s2);
 			show_registers();
 			for (until = now_ms() + secs * 1000ull; now_ms() < until && (why = trouble()) == NULL && (why = too_warm()) == NULL;) {
 				wait_ms(100);
@@ -799,6 +842,15 @@ hakios_torch_init(void)
 		level = 0;
 		return;
 	}
+	if (hakios_board()->torch.channel_mask || hakios_board()->torch.max_ua) {
+		led_mask = hakios_board()->torch.channel_mask;
+		max_ua = hakios_board()->torch.max_ua;
+		if (led_mask == 0 || led_mask > 0x0f || max_ua < IRES_UA || max_ua > MAX_UA || max_ua % IRES_UA) {
+			say("torch: disabled: invalid LED mask or current\n");
+			level = 0;
+			return;
+		}
+	}
 	flash.id = hakios_board()->torch.flash;
 	alarm.id = hakios_board()->torch.temp_alarm;
 	level = level > 3 ? 3 : level;
@@ -811,7 +863,7 @@ hakios_torch_init(void)
 void
 hakios_torch_quiesce(void)
 {
-	uint8_t module = 0xff, channels = 0xff, target = 0xff;
+	uint8_t module = 0xff, channels = 0xff, target = 0;
 
 	if (level < 2 || flash.write == 0) {
 		return;
@@ -830,7 +882,14 @@ hakios_torch_quiesce(void)
 	}
 	(void)spmi_read(&flash, FLASH_MODULE_EN, &module, 1);
 	(void)spmi_read(&flash, FLASH_EN_LED_CTRL, &channels, 1);
-	(void)spmi_read(&flash, FLASH_ITARGET0, &target, 1);
+	/* A single nonzero or unreadable target must prevent a clean shutdown report. */
+	for (unsigned i = 0; i < 4; i++) {
+		uint8_t value = 0xff;
+
+		if (led_mask & (1u << i)) {
+			target |= spmi_read(&flash, (uint8_t)(FLASH_ITARGET0 + i), &value, 1) == NULL ? value : 0xff;
+		}
+	}
 	say("torch: at the run's end the module reads: enable 0x%02x, channels 0x%02x, target 0x%02x%s\n", module, channels, target,
-	    module == 0 && (channels & 0x01) == 0 && target == 0 ? " (dark)" : " (NOT DARK)");
+	    module == 0 && (channels & 0x0f) == 0 && target == 0 ? " (dark)" : " (NOT DARK)");
 }
