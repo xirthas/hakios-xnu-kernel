@@ -703,10 +703,15 @@ def load(problems=None):
                 problems.add(rel, 'panel modes require command-mode DCS and display-scan')
             if not 2 <= len(modes) <= 8 or len({m['hz'] for m in modes}) != len(modes):
                 problems.add(rel, 'expected 2 to 8 distinct panel rates')
-            intervals = [m.get('interval') for m in modes]
-            if any(v is not None for v in intervals) and (not all(v in (1, 2) for v in intervals) or
-                    len({m['hz'] * m['interval'] for m in modes}) != 1):
-                problems.add(rel, 'all intervals must be 1 or 2 TE pulses at one common source rate')
+            # A panel can generate several independent TE rates (interval 1).
+            # Only a source-following mode needs a faster partner for the
+            # temporary divide-by-two transition.
+            if any('interval' in m for m in modes):
+                direct = {m['hz'] for m in modes if m.get('interval') == 1}
+                if not all(m.get('interval') in (1, 2) for m in modes):
+                    problems.add(rel, 'all intervals must be 1 or 2 TE pulses')
+                elif any(m['hz'] * 2 not in direct for m in modes if m['interval'] == 2):
+                    problems.add(rel, 'interval 2 needs an interval 1 mode at twice the rate')
             for m in modes:
                 if not 45 <= m['hz'] <= 130 or not 1 <= len(m['commands']) <= 16:
                     problems.add(rel, 'expected 45 to 130 Hz and 1 to 16 DCS commands')

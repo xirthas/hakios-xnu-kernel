@@ -373,13 +373,15 @@ panel_live(void)
 	interval = 2;
 	CHECK(try_as_root("panel_hz", 50) == EIO && !requests, "unexpected SDE interval");
 	interval = 1;
-	for (unsigned i = 1; i <= 4; i++) {
-		unsigned hz = i % 2 ? 50 : 100;
+	/* Visit every ordered pair, including direct-to-direct changes. */
+	const unsigned rates[] = { 50, 80, 100, 80, 50, 100 };
+	for (unsigned i = 1; i <= sizeof(rates) / sizeof(rates[0]); i++) {
+		unsigned hz = rates[i - 1];
 		CHECK(!try_as_root("panel_hz", hz) && get("panel_hz") == hz && scan_hz == hz, "switch %u", i);
 		CHECK(notifications == 2 * i && notified_hz == hz && interval == 1, "framebuffer %u", i);
 	}
 	hakios_backlight_quiesce();
-	CHECK(requests == 4 && !m.errors, "no redundant restore");
+	CHECK(requests == 6 && !m.errors, "no redundant restore");
 }
 
 static void

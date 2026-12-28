@@ -114,7 +114,8 @@ calibration. The framebuffer uses the confirmed nominal rate in preference to
 Each `mode@N` supplies `hz` and a list of independent low-power DCS writes on
 virtual channel 0. Start each hex string with the packet type (`15` for two
 payload bytes or `39` for 1–12), followed by the payload. Use modes with the
-same resolution, lane rate and PHY timings. No PLL changes are made.
+same resolution and lane rate that work with the firmware PHY settings.
+The driver keeps the existing PHY and PLL configuration for every rate.
 
 With `te-pin`, the driver also samples rising edges of the panel's TE signal
 through TLMM without reconfiguring the pin. The measured periods must identify
@@ -122,11 +123,13 @@ one firmware mode within 5% before any switch. If the new timing cannot be
 confirmed, the driver attempts to restore the original mode. It also restores
 that mode when returning to the loader.
 
-For panels that follow the source, set `interval` on all modes (1 or 2, with
-the same product of rate and interval). This requires SDE auto-refresh on every
-TE at entry. During a transition to the slower mode, submit on every second TE
-for six target periods, then resume one transfer per TE before measuring.
-Omit this property to leave the auto-refresh register alone.
+If a panel needs a gap in frame submissions to slow down, set `interval`
+on every mode. Use 1 for each rate the panel can generate directly. Use 2
+for a source-following rate with a direct mode at twice its frequency.
+This requires SDE auto-refresh on every TE at entry. On a transition to an
+interval-2 mode, submit on every second TE for six target periods, then
+resume one transfer per TE before measuring. Omit the property on all modes
+to leave the auto-refresh register alone.
 
 ### Changing the rate at runtime
 

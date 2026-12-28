@@ -26,6 +26,11 @@
 			interval = <1>;
 			commands = "15 ab 64";
 		};
+		mode@2 {
+			hz = <80>;
+			interval = <1>;
+			commands = "15 ab 50";
+		};
 		panel-mode = "command";
 		min = <1>;                      // qcom,mdss-dsi-bl-min-level
 		max = <2047>;                   // qcom,mdss-dsi-bl-max-level
