@@ -1873,7 +1873,7 @@ IOMobileFramebuffer::helperMain(void * self, wait_result_t result __unused)
 }
 
 /*
- * The model of the panel's readouts (gPanel), from its counters, watched for up to a tenth of a second:
+ * The model of the panel's readouts (gPanel), from its counters, with a 100 ms budget per attempt:
  * two lines of one readout give the time a line takes, the beginnings of two readouts the period.
  * Anything that does not look like a command-mode panel's readout leaves the model off, and this
  * driver as it was without one.
@@ -1883,7 +1883,8 @@ IOMobileFramebuffer::scanCalibrate(void)
 {
 	uint64_t deadline = mach_absolute_time() + usToAbs(100000), at[2] = { 0, 0 }, start = 0, now;
 	uint32_t frame, line, frames[2] = { 0, 0 }, lines[2] = { 0, 0 }, firstFrame = 0;
-	bool counting = false;
+	bool counting = false, retried = false;
+	const uint32_t hz = __atomic_load_n(&gPanelHz, __ATOMIC_RELAXED);
 
 	if (!hakios_display_scan_start()) {
 		printf("MiniIOMobileFramebuffer: panel scan: no readout counters on this board: frames written at once\n");
@@ -1924,6 +1925,22 @@ IOMobileFramebuffer::scanCalibrate(void)
 			uint64_t ns;
 
 			absolutetime_to_nanoseconds(period, &ns);
+			/* A missed transfer can stretch three counter intervals over
+			 * four refreshes and still pass the general scan bounds. For
+			 * a confirmed hardware mode require the same 5% tolerance as
+			 * the panel driver. Never derive a period from fb_hz here. */
+			if (hz && (ns < 950000000ULL / hz || ns > 1050000000ULL / hz)) {
+				printf("MiniIOMobileFramebuffer: panel scan: %llu us inconsistent with %u Hz, %s\n",
+				    ns / 1000, hz, retried ? "frames written at once" : "sampling again");
+				if (retried) {
+					return;
+				}
+				retried = true;
+				firstFrame = frame;
+				start = later;
+				deadline = now + usToAbs(100000);
+				continue;
+			}
 			/* (a command-mode panel's readout takes half a refresh or so; a video panel's is the refresh but its blanking) */
 			if (ns < NSEC_PER_SEC / 130 || ns > NSEC_PER_SEC / 45 ||
 			    gPanel.line_ticks * fPanelHeight >= (hakios_display_scan_video() ? period : period * 9 / 10)) {
