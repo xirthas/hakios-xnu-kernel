@@ -418,12 +418,28 @@ dcs_transfer(const uint32_t *words, unsigned n, uint32_t length, uint32_t raw, b
 		/* not while a frame is on its way to a command-mode panel (about half of every frame) */
 		uint64_t until = now_us() + 20000;
 
-		while ((rd(dsi + DSI_STATUS) & DSI_STATUS_CMD_MDP_BUSY) && now_us() < until) {
+		/* The final TE sample can return just before auto-refresh starts
+		 * a transfer. For timing writes confirm idle across a poll interval.
+		 * If MDP becomes busy between reads, keep waiting on the same
+		 * deadline rather than failing the first packet of the restore. */
+		for (;;) {
+			if (!(rd(dsi + DSI_STATUS) & DSI_STATUS_CMD_MDP_BUSY)) {
+				if (!timing) {
+					break;
+				}
+				delay(50);
+				if (!(rd(dsi + DSI_STATUS) & DSI_STATUS_CMD_MDP_BUSY)) {
+					break;
+				}
+			}
+			if (now_us() >= until) {
+				if (timing) {
+					say("panel: MDP busy for 20 ms, timing packet not sent\n");
+					return false;
+				}
+				break;
+			}
 			delay(50);
-		}
-		/* A partial mode switch must never overlap a frame in flight. */
-		if (timing && (rd(dsi + DSI_STATUS) & DSI_STATUS_CMD_MDP_BUSY)) {
-			return false;
 		}
 	}
 	if (!found_known) {
@@ -467,7 +483,13 @@ dcs_transfer(const uint32_t *words, unsigned n, uint32_t length, uint32_t raw, b
 	int_clear(INT_CMD_DMA_DONE);
 	/* Timing sequences stop on the first failure. Never retry a lone packet. */
 	if (timing) {
-		return sent && !(rd(dsi + DSI_INT_CTRL) & INT_ERROR);
+		uint32_t status = rd(dsi + DSI_INT_CTRL);
+		if (!sent || (status & INT_ERROR)) {
+			say("panel: timing DMA %s (int %#x, status %#x)\n", sent ? "error" : "timeout",
+			    status, rd(dsi + DSI_STATUS));
+			return false;
+		}
+		return true;
 	}
 	if (!sent) {
 		/* (one may be lost to a moment's trouble; more in a row and the controller is not listening) */

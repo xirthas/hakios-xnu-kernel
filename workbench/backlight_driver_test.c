@@ -34,6 +34,7 @@ struct dsi_model {
 	unsigned deaf_for;              /* ... or not for so many commands, from the next on */
 	bool erring;                    /* every command ends with the error bit (INT_CTRL bit 24) set */
 	unsigned reads_since_clear;     /* (video mode: a frame ends a few reads after VIDEO_DONE was cleared) */
+	bool start_frame;               /* begin a transfer after the next idle sample */
 	unsigned busy_reads;            /* (command mode: so many reads of STATUS busy after a command) */
 	/* what the panel was sent */
 	uint32_t sent[4096];
@@ -154,6 +155,10 @@ hakios_test_rd(vm_offset_t a)
 			if (m.busy_reads) {
 				m.busy_reads--;
 				return m.status | 4;
+			}
+			if (m.start_frame) {
+				m.start_frame = false;
+				m.busy_reads = 3;
 			}
 			return m.status;
 		case 0x03c: return m.dma_ctrl;
@@ -399,8 +404,11 @@ panel_modes(void)
 	boot_args = "backlight=2 fb_scan=1 panel_hz=50";
 	CHECK(hakios_panel_hz() == 50 && scan_hz == 50 && interval == 1, "measured slower timing");
 	CHECK(hakios_panel_hz() == 50 && requests == 1, "startup only once");
+	m.busy_reads = 0;
+	m.start_frame = true;
 	hakios_backlight_quiesce();
-	CHECK(requests == 2 && scan_hz == 100 && interval == 1 && !m.errors, "returned to firmware timing");
+	CHECK(!m.start_frame && requests == 2 && scan_hz == 100 && interval == 1 && !m.errors,
+	    "restored firmware timing despite a frame starting between status reads");
 }
 
 static void
