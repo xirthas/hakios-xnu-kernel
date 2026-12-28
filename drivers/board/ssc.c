@@ -63,6 +63,8 @@ extern void hakios_als_report(uint32_t millilux, const char *source);
 #define EVENT_CONFIG            768u            /* from a sensor: the stream as it runs */
 #define EVENT_SAMPLE            1025u
 #define EVENT_PROXIMITY         769u
+#define EVENT_STEP_INITIAL      775u
+#define EVENT_STEP_COUNT        1028u
 
 #define RATE_50_HZ              0x42480000u     /* 50.0f */
 
@@ -273,6 +275,10 @@ pr_varint(struct pr *r, uint64_t *v)
 	for (unsigned shift = 0; shift < 64 && r->at < r->end; shift += 7) {
 		uint8_t b = *r->at++;
 
+		/* Do not let an overflowing varint wrap into a valid counter. */
+		if (shift == 63 && b > 1) {
+			return false;
+		}
 		*v |= (uint64_t)(b & 0x7f) << shift;
 		if ((b & 0x80) == 0) {
 			return true;
@@ -725,6 +731,63 @@ gesture_event(unsigned s, uint32_t message, uint64_t hub_time, const uint8_t *da
 	}
 }
 
+/* Some pedometers send the initial count (775) and updates (1028) as
+ * an integer in field 1. Preserve motion.h's cumulative float bits
+ * without using the FPU in the kernel. Round ties to even above 2^24. */
+static uint32_t
+step_bits(uint32_t steps)
+{
+	if (!steps) {
+		return 0;
+	}
+	unsigned exponent = 31u - __builtin_clz(steps);
+	uint32_t significand = steps << (31u - exponent);
+	uint32_t rounded = significand >> 8, remainder = significand & 0xffu;
+	if (remainder > 128 || (remainder == 128 && (rounded & 1))) {
+		rounded++;
+	}
+
+	/* Addition carries a rounded-up significand into the exponent. */
+	return ((exponent + 126u) << 23) + rounded;
+}
+
+static void
+step_event(uint32_t message, uint64_t hub_time, const uint8_t *data, size_t length)
+{
+	struct pr r = { data, data + length };
+	unsigned field, wire;
+	uint64_t value;
+	const uint8_t *bytes;
+	size_t n;
+	uint32_t v[3] = { 0 };
+	bool have_steps = false;
+
+	while (r.at < r.end) {
+		if (!pr_field(&r, &field, &wire, &value, &bytes, &n) || field == 0) {
+			goto bad;
+		}
+		if (field == 1) {
+			if (wire != 0 || value > 0xffffffffu || have_steps) {
+				goto bad;
+			}
+			v[0] = step_bits((uint32_t)value);
+			have_steps = true;
+		}
+	}
+	if (have_steps) {
+		lck_mtx_lock(&ssc_lock);
+		uint32_t count = keep_sample(HAKIOS_MOTION_STEPS, hub_time, v, -1);
+		lck_mtx_unlock(&ssc_lock);
+		if (count <= 2) {
+			tell("ssc: step counter sample %u: %lld steps\n", count, milli(v[0]) / 1000);
+		}
+		return;
+	}
+bad:
+	say_raw(HAKIOS_MOTION_STEPS, message, data, length);
+	ssc.bad++;
+}
+
 /* The proximity sensor's own event {1 near (1) or far (0), 2 its raw reading}. */
 static void
 proximity_event(uint64_t hub_time, const uint8_t *data, size_t length)
@@ -796,6 +859,8 @@ report(const uint8_t *data, size_t length)
 					gesture_event((unsigned)s, (uint32_t)message, hub_time, body, body_length);
 				} else if (message == EVENT_PROXIMITY && s == HAKIOS_MOTION_PROXIMITY) {
 					proximity_event(hub_time, body, body_length);
+				} else if (s == HAKIOS_MOTION_STEPS && (message == EVENT_STEP_INITIAL || message == EVENT_STEP_COUNT)) {
+					step_event((uint32_t)message, hub_time, body, body_length);
 				} else if (message == EVENT_SAMPLE) {
 					sample_event((unsigned)s, hub_time, body, body_length);
 				} else if (message == EVENT_ATTRIBUTES) {
