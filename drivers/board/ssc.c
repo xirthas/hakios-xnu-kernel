@@ -118,6 +118,12 @@ keep_sample(unsigned s, uint64_t hub_time, const uint32_t v[3], int32_t accuracy
 	uint32_t count = ++ssc.motion.sample[s].count, at = (count - 1) % HAKIOS_MOTION_RING;
 	uint64_t now = mach_absolute_time();
 
+	/* An on-change sensor can omit the rate in its configuration. Its
+	 * first sample confirms the stream. Ignore late reports after disable
+	 * for this purpose, and keep one-shot gestures out of the stream mask. */
+	if (kinds[s].on_change && ssc.peer && (active & ~single_shot & (1u << s))) {
+		ssc.motion.streaming |= 1u << s;
+	}
 	ssc.motion.sample[s].time = now;
 	ssc.motion.sample[s].hub_time = hub_time;
 	memcpy(ssc.motion.sample[s].v, v, sizeof(ssc.motion.sample[s].v));
@@ -924,10 +930,16 @@ follow_wanted(uint32_t *now_active, uint64_t light_ready_ns)
 				ask_attributes(s);
 				sleep_ms(20);
 			}
-			ask_stream(s, RATE_50_HZ);
+			/* The receive thread may see the initial state before send returns. */
 			lck_mtx_lock(&ssc_lock);
 			*active_bits |= 1u << s;
 			lck_mtx_unlock(&ssc_lock);
+			if (ask_stream(s, RATE_50_HZ) != 0) {
+				lck_mtx_lock(&ssc_lock);
+				*active_bits &= ~(1u << s);
+				lck_mtx_unlock(&ssc_lock);
+				continue;
+			}
 		} else {
 			ssc_request(ssc.sensor[s].low, ssc.sensor[s].high, MSG_DISABLE, NULL, 0);
 			lck_mtx_lock(&ssc_lock);
