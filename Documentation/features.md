@@ -34,6 +34,7 @@ the two the same. What each key means is in `arch/arm64/boot/dts/_template/soc.d
 | `imu-bmi160` | `pins { }` | `imu { }`: `sda`, `scl`, `interrupt`, `address`, `full-scale`, `mount` | `sensors=1 looks; sensors=2 follows the orientation` |
 | `touch-ft5x06` | `pins { }` | `touch-i2c { }`: `sda`, `scl`, `interrupt`, `reset`, `address`, `contacts`, `coordinates` | `touchscreen=-1 looks; touchscreen=1` |
 | `bluetooth-wcn6750` | `pins { }`; `clocks { }`; `rpmh { }` | `bt-wcn6750 { }`: `serial-engine`, `wrapper` | `bt=-1 looks; bt=1 identifies the controller; bt=2 is Bluetooth for Darwin` |
+| `slpi` | `rpmh { }`; `ipc { }` | `slpi { }`: `memory`, `memory-size` | `slpi=1 with adsp=1` |
 
 For an AW86927, set either `f0-calibration` or `keep-f0`. The latter requires boot firmware
 to leave the chip out of reset with a calibrated trim. `firmware` names the RAM bank in `/fw`

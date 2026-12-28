@@ -41,6 +41,7 @@ PARTS = [
     ('Sound', 'sound', [r'WHAT DARWIN PLAYS GOES TO THE SPEAKERS', r'THE TONE PLAYS NOW'],
      [r'DID NOT START', r'HAS GIVEN NO PERIOD', r'HAS NOT GIVEN EVERY PERIOD', r'REFUSED', r'DID NOT TAKE']),
     ('Speaker amplifiers', 'speaker', [r'RUNS, unmuted', r'BOTH AMPLIFIERS ARE CONFIGURED'], [r'failed']),
+    ('Sensor DSP', 'slpi', [r'SLPI UP AND LINKED'], [r'FAILED', r'GIVEN UP', r'no ADSP rail handover']),
     ('Audio DSP', 'adsp', [r'THE AUDIO DSP IS UP AND LINKED', r'versions .* the channel'], [r'DID NOT COME UP', r'DOES NOT ACKNOWLEDGE', r'taken down', r'SAYS IT HAS GIVEN UP']),
     ('Wi-Fi DSP', 'wifi', [r'QRTR: the DSP is node'], [r'NOT A WORD FROM THE DSP', r'SAYS IT HAS GIVEN UP']),
     ('Wi-Fi driver', 'lx', [r'using the early radio pool'],

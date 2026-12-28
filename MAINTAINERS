@@ -31,6 +31,7 @@ F:	drivers/board/speaker.c
 F:	drivers/board/mic.c
 F:	drivers/board/guard.c
 F:	drivers/board/adsp.c
+F:	drivers/board/slpi.c
 F:	components/audio/
 F:	include/board/audio.h
 T:	workbench/audio_device_test.c
@@ -42,7 +43,7 @@ T:	workbench/mic_driver_test.c
 T:	workbench/adsp_driver_test.c
 T:	workbench/guard_test.c
 D:	Documentation/drivers.md
-K:	speaker-aw88261, mic-wcd938x, adsp; sound=, adsp=
+K:	speaker-aw88261, mic-wcd938x, adsp, slpi; sound=, adsp=, slpi=
 
 BACKLIGHT AND BRIGHTNESS
 F:	drivers/board/backlight.c

@@ -164,6 +164,7 @@ BOARD_SCHEMA = {
                 'sound_pins': ([int], True), 'sound_function': (int, True), 'tdm': (int, False)},
     'buttons': {'pon': (int, True), 'volume_up': (int, True), 'pon_name': (str, False), 'volume_up_name': (str, False)},
     'rtc': {'peripheral': (int, True), 'name': (str, False)},
+    'slpi': {'memory': (int, True), 'memory_size': (int, True)},
     'adsp': {'firmware': (str, True), 'memory': (int, True), 'memory_size': (int, True),
              'charge_counter_divisor': (int, False), 'gpr': (bool, False),
              'batt_temp_property': (int, False), 'positive_charging': (bool, False)},
@@ -202,7 +203,7 @@ FEATURE_NEEDS = {'bluetooth-wcn-uart': ('pins', 'clocks', 'rpmh', 'spmi'), 'virt
                  'touch-ft5x06': ('pins',),      # (and rpmh, if its touch_i2c names a supply: feature_needs())
                  'speaker-aw88261': ('pins', 'clocks', 'rpmh', 'smmu'), 'haptic-aw86927': ('pins',),
                  'imu-lsm6dso': ('pins',), 'imu-bmi160': ('pins',),
-                 'adsp': ('rpmh', 'ipc'), 'wifi-wcn6750': ('rpmh', 'pins', 'spmi', 'ipc', 'smmu'), 'mic-wcd938x': ('pins', 'lpass'),
+                 'adsp': ('rpmh', 'ipc'), 'slpi': ('rpmh', 'ipc'), 'wifi-wcn6750': ('rpmh', 'pins', 'spmi', 'ipc', 'smmu'), 'mic-wcd938x': ('pins', 'lpass'),
                  'bluetooth-wcn6750': ('pins', 'clocks', 'rpmh')}
 # ... and the stream of the SMMU that a part's DMA comes in on: [stream ID, mask], from the device tree's iommus
 STREAM_OF = {'speaker-aw88261': 'audio_stream', 'wifi-wcn6750': 'wifi_stream', 'camera-sm7325': 'camera_stream'}
@@ -217,6 +218,7 @@ FEATURE_BOOTARGS = {
     'battery-uefi': 'battery=1',
     'buttons-pmic': 'buttons=1',
     'adsp': 'adsp=1',
+    'slpi': 'slpi=1 with adsp=1',
     'display-scan': 'fb_scan=1, the default',
     'gpu-a660': 'gpu=1',
     'virtio': 'virtio_net=1, virtio_input=1',
@@ -237,7 +239,7 @@ FEATURE_BOOTARGS = {
 # features that are a driver of one part as one phone has it wired, by the first word of their names
 PART_DRIVERS = ('bluetooth', 'touch', 'speaker', 'haptic', 'imu', 'torch', 'camera', 'wifi', 'mic', 'modem')
 # ... and of the board's own file
-FEATURE_NEEDS_OF_BOARD = {'bluetooth-wcn-uart': 'bluetooth', 'gpu-a660': 'gpu', 'adsp': 'adsp', 'buttons-pmic': 'buttons', 'torch-pm8350c': 'torch',
+FEATURE_NEEDS_OF_BOARD = {'bluetooth-wcn-uart': 'bluetooth', 'gpu-a660': 'gpu', 'adsp': 'adsp', 'slpi': 'slpi', 'buttons-pmic': 'buttons', 'torch-pm8350c': 'torch',
                           'haptic-aw86927': 'haptic', 'speaker-aw88261': 'speaker', 'mic-wcd938x': 'mic', 'touch-goodix': 'touch',
                           'touch-ft3658u': 'touch', 'touch-ft5x06': 'touch_i2c', 'camera-sm7325': 'camera', 'imu-lsm6dso': 'imu',
                           'imu-bmi160': 'imu', 'bluetooth-wcn6750': 'bt_wcn6750'}
@@ -886,6 +888,15 @@ def load(problems=None):
             problems.add(f'{rel} [rtc]', f'peripheral = {clock["peripheral"]:#x}: SPMI slave << 8 | the high byte of the '
                                          "RTC's registers (0x061: slave 0, registers 0x6100)")
         adsp = data.get('adsp')
+        slpi = data.get('slpi')
+        if slpi:
+            start, size = slpi['memory'], slpi['memory_size']
+            if not start or not size or (start | size) & 0xfff or start + size > 0xfffff000:
+                problems.add(f'{rel} [slpi]', 'expected a nonempty page-aligned reservation below 4 GiB')
+            if not adsp or 'adsp' not in data.get('features', []):
+                problems.add(f'{rel} [slpi]', 'slpi requires adsp and its firmware directory')
+            elif start < adsp['memory'] + adsp['memory_size'] and adsp['memory'] < start + size:
+                problems.add(f'{rel} [slpi]', 'sensor and audio DSP memory ranges overlap')
         if adsp is not None:
             if adsp['memory_size'] == 0 or adsp['memory_size'] & 0xfff:
                 problems.add(f'{rel} [adsp]', 'memory_size: whole pages, and not 0')
@@ -1278,6 +1289,9 @@ def table_text(socs, boards):
             levels = (f', .channel_mask = {torch["channel_mask"]:#04x}, .max_ua = {torch["max_ua"]}'
                       if 'channel_mask' in torch else '')
             out.append(f'\t\t.torch = {{ .flash = {torch["flash"]:#05x}, .temp_alarm = {torch["alarm"]:#05x}{levels} }},')
+        slpi = board.get('slpi')
+        if slpi:
+            out.append(f'\t\t.slpi = {{ .memory = {slpi["memory"]:#010x}, .memory_size = {slpi["memory_size"]:#010x} }},')
         adsp = board.get('adsp')
         if adsp:
             options = ''.join(f'.{key} = {int(adsp[key])}, ' for key in

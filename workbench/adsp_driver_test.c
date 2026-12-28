@@ -105,6 +105,9 @@ void hakios_ssc_dsp_down(void) { }
 void hakios_fastrpc_dsp_up(void) { }
 void hakios_fastrpc_dsp_down(void) { }
 void hakios_fastrpc_input(const uint8_t *data __unused, uint32_t length __unused) { }
+void hakios_slpi_start(void) { }
+void hakios_slpi_stop(void) { }
+void hakios_slpi_quiesce(void) { }
 void loader_return(void) { }
 
 #pragma GCC diagnostic ignored "-Wformat"

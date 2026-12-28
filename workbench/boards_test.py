@@ -562,6 +562,18 @@ class Check(Sandbox):
                       '.charge_counter_divisor = 1 },',
                       boards.table_text(*boards.load()))
 
+        self.board('"adsp"', '"adsp", "slpi"')
+        self.assertIn('feature "slpi" needs slpi { }', self.problems())
+        listed = path.read_text()
+        sensor = '/ {\n\tslpi {\n\t\tmemory = <0x90000000>;\n\t\tmemory-size = <0x1000000>;\n\t};\n};\n'
+        path.write_text(listed + sensor.replace('0x90000000', '0x88000000'))
+        self.assertIn('DSP memory ranges overlap', self.problems())
+        path.write_text(listed + sensor)
+        self.assertIn('.slpi = { .memory = 0x90000000, .memory_size = 0x01000000 },',
+                      boards.table_text(*boards.load()))
+        self.board('"adsp", "slpi"', '"slpi"')
+        self.assertIn('slpi requires adsp', self.problems())
+
     def test_a_gpu_is_described_in_full(self):
         path = self.dir / 'devices/phone/board.dts'
         plain = path.read_text()

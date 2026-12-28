@@ -38,10 +38,10 @@
  *              since the phone was started (its SMP2P item is there if so), its last words
  *   2  reads   the firmware in the small image: is it whole, does it fit the reserved memory
  *   3  writes  the always-on processor's mailbox open, unless it is (the Wi-Fi may have opened it)
- *   4  asks    TrustZone to take the image's header (image 1) and where the image will be; a
+ *   4  asks    TrustZone to take the image's header and where the image will be; a
  *              DSP that a kernel before this one left running is asked to stop and shut down first
  *   5  writes  the image into the DSP's memory, and reads it back
- *   6  writes  our SMP2P item (429) into the shared memory, and our two marks of GLINK to zero
+ *   6  writes  our SMP2P item into the shared memory, and our two marks of GLINK to zero
  *   7  asks    RPMh for the DSP's rails, writes "adsp: on" to the always-on processor, asks
  *              TrustZone to authenticate and start the DSP, and watches for its first words
  *              (answering in our item what SMP2P has us answer)
@@ -110,11 +110,24 @@
 extern lck_mtx_t hakios_aop_mailbox_lock;
 extern lck_mtx_t hakios_smem_alloc_lock;
 
-static LCK_GRP_DECLARE(adsp_lock_group, "hakios-adsp");
+/* slpi.c uses this transport in a separate translation unit. Each remote
+ * needs its own SMP2P, GLINK and QRTR state while both DSPs are running. */
+#ifndef HAKIOS_SLPI
+#define DSP_NAME "adsp"
+#define DSP_LABEL "AUDIO DSP"
+#define SMEM_ADSP 2
+#define ITEM_SMP2P_OURS 429
+#define ITEM_SMP2P_THEIRS 443
+#define ITEM_CRASH_REASON 423
+#define IPCC_LPASS 3u
+#define PAS_ADSP 1
+#endif
+
+static LCK_GRP_DECLARE(adsp_lock_group, "hakios-" DSP_NAME);
 
 #define STEPS                   11
 
-static uint32_t last_step, pause_ms = 2200, listen_seconds = 3;
+static uint32_t pause_ms = 2200, listen_seconds = 3;
 static uint32_t step;                   /* the one being performed */
 static uint32_t new_from;               /* the first of the steps that have not been seen to work: they wait */
 static char last_write[96] = "nothing written";
@@ -129,8 +142,12 @@ static LCK_MTX_DECLARE(say_lock, &adsp_lock_group);
 static bool quiet;
 
 static void
-say_line(const char *line, bool aloud)
+say_line(char *line, bool aloud)
 {
+#ifdef HAKIOS_SLPI
+	/* Identify the sender of shared transport diagnostics. */
+	if (!strncmp(line, "adsp:", 5)) memcpy(line, DSP_NAME, 4);
+#endif
 	if (leaving) {
 		for (const char *c = line; *c != 0; c++) {
 			loader_log_putc(*c);
@@ -270,7 +287,6 @@ put(struct block *b, const char *name, uint32_t offset, uint32_t value)
 #define SMEM_PHYS               ((unsigned long)hakios_board()->ipc.smem)       /* the SoC file's ipc { } */
 #define SMEM_SIZE               (hakios_board()->ipc.smem_size)
 #define SMEM_US                 0
-#define SMEM_ADSP               2               /* dt: qcom,remote-pid of qcom,smp2p-adsp and qcom,glink/adsp */
 
 #include "smem.h"                    /* the area's structures, its partitions and their items */
 
@@ -279,9 +295,6 @@ put(struct block *b, const char *name, uint32_t offset, uint32_t value)
  * ours -- the Wi-Fi's <617 616> are in the same order; taken the other way round, the DSP made
  * our item its own and never said "up" --, and qcom,smem-id of qcom,lpass@3700000).
  */
-#define ITEM_SMP2P_OURS         429
-#define ITEM_SMP2P_THEIRS       443
-#define ITEM_CRASH_REASON       423
 
 static const volatile uint8_t *smem;
 
@@ -350,11 +363,11 @@ show_partition(void)
 	char line[320];
 
 	if (partition == 0 || !smem_peek(partition, &header, sizeof(header))) {
-		printf("adsp: %u: there is no partition for us and the audio DSP (0 and 2)\n", step);
+		printf("adsp: %u: there is no partition for us and the DSP\n", step);
 		return;
 	}
 	count = smem_items(partition, cacheline, found, 256);
-	printf("adsp: %u: the partition for us and the audio DSP (0 and 2): at %#lx, %#x bytes, of which %#x free; %u items\n", step,
+	printf("adsp: %u: the partition for us and the DSP: at %#lx, %#x bytes, of which %#x free; %u items\n", step,
 	    SMEM_PHYS + partition, size, header.free_cached - header.free_uncached, count);
 	for (unsigned i = 0; i < count && i < 256;) {
 		int at = 0;
@@ -438,7 +451,7 @@ show_crash_reason(void)
 	if (text[0] == 0) {
 		printf("adsp: %u: item %u, the DSP's last words (%u bytes): none\n", step, ITEM_CRASH_REASON, size);
 	} else {
-		printf("adsp: %u: THE AUDIO DSP'S LAST WORDS (item %u, %u bytes): \"%s\"\n", step, ITEM_CRASH_REASON, size, text);
+		printf("adsp: %u: THE DSP'S LAST WORDS (item %u, %u bytes): \"%s\"\n", step, ITEM_CRASH_REASON, size, text);
 	}
 }
 
@@ -448,7 +461,6 @@ show_crash_reason(void)
 
 static struct block aoss = { "mailbox", 0, 0x400 };              /* where: the SoC file's ipc { }, at the start */
 
-#define IPCC_LPASS              3u              /* dt: mboxes of qcom,smp2p-adsp and qcom,glink/adsp */
 
 static struct block ipcc = { "ipcc", 0, 0x1000 };                /* where: the SoC file's ipc { }, at the start */
 
@@ -478,7 +490,7 @@ doorbells(void)
 			uint64_t now = now_us() - doorbell.since;
 
 			doorbell.said++;
-			printf("adsp: doorbell: +%llu.%03llu ms: signal %u of the audio DSP; heard and cleared\n", now / 1000, now % 1000,
+			printf("adsp: doorbell: +%llu.%03llu ms: signal %u of the DSP; heard and cleared\n", now / 1000, now % 1000,
 			    who & 0xffff);
 		}
 	}
@@ -717,7 +729,7 @@ rails_locked(uint32_t level)
 	}
 	printf("adsp: %u: about to ask RPMh, through TCS %u, for lcx.lvl (%#x) = %u and lmx.lvl (%#x) = %u (level %u%s)\n", step,
 	    RPMH_TCS, addresses[0], values[0], addresses[1], values[1], level, level == 0 ? ": given back" : "");
-	snprintf(last_write, sizeof(last_write), "step %u asked RPMh for the audio DSP's rails at level %u", step, level);
+	snprintf(last_write, sizeof(last_write), "step %u asked RPMh for the DSP's rails at level %u", step, level);
 	hold();
 	wr(rsc.base + RSC_IRQ_CLEAR, 1u << RPMH_TCS);
 	for (unsigned r = 0; r < 2; r++) {
@@ -756,14 +768,14 @@ step_survey(void)
 	struct smp2p words;
 	uint32_t size = 0;
 
-	announce("read our partition with the audio DSP in the shared memory, and its items");
+	announce("read our partition with the DSP in the shared memory, and its items");
 	show_partition();
 	if (dsp_words(&words)) {
-		show_words("the DSP's item (443) is there: it has run since the phone was started", &words);
+		show_words("the DSP's item is there: it has run since the phone was started", &words);
 	} else {
-		printf("adsp: %u: the DSP's SMP2P item (443) is not there: it has not run since the phone was started\n", step);
+		printf("adsp: %u: the DSP's SMP2P item is not there: it has not run since the phone was started\n", step);
 	}
-	printf("adsp: %u: our SMP2P item (429): %s; GLINK's descriptor (478): %s, our queue (479): %s, the DSP's (480): %s\n", step,
+	printf("adsp: %u: our SMP2P item: %s; GLINK's descriptor (478): %s, our queue (479): %s, the DSP's (480): %s\n", step,
 	    smem_item(ITEM_SMP2P_OURS, &size) ? "there" : "not there", smem_item(478, &size) ? "there" : "NOT THERE",
 	    smem_item(479, &size) ? "there" : "NOT THERE", smem_item(480, &size) ? "there" : "not there (the DSP makes it)");
 	show_crash_reason();
@@ -778,8 +790,10 @@ step_survey(void)
 #define ADSP_MEMORY_SIZE        adsp_memory_size
 static uint32_t adsp_memory, adsp_memory_size;  /* the board's adsp { } memory and memory_size */
 static const char *adsp_firmware = "fw";        /* ... and its firmware directory */
+#ifndef HAKIOS_SLPI
 static uint32_t charge_counter_divisor = 1;     /* ... and what its battery manager counts charge in */
-#define PAS_ADSP                1               /* dt: qcom,pas-id */
+#endif
+
 
 /*
  * A file of /fw on the root file system, read whole into memory of ours: the system image, where
@@ -833,6 +847,7 @@ static bool from_root;                  /* a file of the image came from the roo
 /* For the sound (board/sound.c): a file of /fw on the root, read whole into memory of ours, and given back. */
 extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);   /* board/image.c */
 
+#ifndef HAKIOS_SLPI
 const uint8_t *
 hakios_adsp_fw_file(const char *name, uint64_t *size)
 {
@@ -861,6 +876,7 @@ hakios_adsp_fw_free(const uint8_t *data, uint64_t size)
 	kfree_data(ours, size);
 }
 
+#endif
 /*
  * A file of fw/ in the small image (ADSP=1 userland/build.sh puts fw-audio/ there), else of the board's firmware
  * directory on the root (above). *owned: whether it is memory of ours, read from the root, to be given back (at *size, its
@@ -937,10 +953,10 @@ step_firmware(void)
 	uint64_t size = 0, files = 0;
 	uint32_t count, hashes = 0, lowest = ~0u, highest = 0, origin;
 
-	announce("find the audio DSP's image in the small image or on the root, and check it against its own header");
+	announce("find the DSP's image in the small image or on the root, and check it against its own header");
 	image_forget();
 	image.segments = 0;
-	header = image_file("adsp.mdt", &size, &image.header_owned);
+	header = image_file(DSP_NAME ".mdt", &size, &image.header_owned);
 	if (header == NULL) {
 		return false;
 	}
@@ -948,7 +964,7 @@ step_firmware(void)
 	image.header_size = size;
 	count = mdt_segment_count(header, size, MAX_SEGMENTS, PAGE_SIZE);
 	if (count == 0) {
-		printf("adsp: %u: adsp.mdt is not such a header (%llu bytes)\n", step, size);
+		printf("adsp: %u: MDT file is not such a header (%llu bytes)\n", step, size);
 		goto fail;
 	}
 	origin = mdt_origin(header, count, ADSP_MEMORY);
@@ -982,7 +998,7 @@ step_firmware(void)
 			uint64_t file_size = 0;
 			bool owned = false;
 
-			snprintf(name, sizeof(name), "adsp.b%02u", i);
+			snprintf(name, sizeof(name), DSP_NAME ".b%02u", i);
 			image.segment[image.segments].file = image_file(name, &file_size, &owned);
 			if (image.segment[image.segments].file == NULL) {
 				goto fail;
@@ -1129,7 +1145,7 @@ dsp_ask_to_stop(uint32_t bound_ms)
 	value_at = at + SMP2P_AT_VALUE((uint32_t)entry);
 	printf("adsp: %u: about to ask the DSP to stop: bit 0 of our entry \"%s\" at %#lx, and its SMP2P doorbell\n", step,
 	    OUR_ENTRY_STOP, SMEM_PHYS + value_at);
-	snprintf(last_write, sizeof(last_write), "step %u asked the audio DSP to stop", step);
+	snprintf(last_write, sizeof(last_write), "step %u asked the DSP to stop", step);
 	smem_poke(value_at, ours.entry[entry].value | DSP_STOP);
 	hakios_barrier();
 	wr(ipcc.base + IPCC_SEND, IPCC_LPASS << 16 | IPCC_SMP2P);
@@ -1143,7 +1159,7 @@ dsp_ask_to_stop(uint32_t bound_ms)
 	}
 	state = dsp_words(&theirs) ? dsp_state(&theirs) : 0;
 	printf("adsp: %u: %s after %llu.%03llu ms; its entry says %#x\n", step, state & DSP_STOP_ACK ?
-	    "THE AUDIO DSP ACKNOWLEDGES THE STOP" : "THE AUDIO DSP DOES NOT ACKNOWLEDGE THE STOP", (now - asked) / 1000,
+	    "THE DSP ACKNOWLEDGES THE STOP" : "THE DSP DOES NOT ACKNOWLEDGE THE STOP", (now - asked) / 1000,
 	    (now - asked) % 1000, state);
 	smem_poke(value_at, ours.entry[entry].value & ~DSP_STOP);
 	hakios_barrier();
@@ -1160,24 +1176,24 @@ dsp_shutdown(const char *why)
 	uint64_t answer = ~0ull;
 	int32_t result;
 
-	printf("adsp: %u: %s: the audio DSP is asked to stop, then TrustZone to shut it down\n", step, why);
+	printf("adsp: %u: %s: the DSP is asked to stop, then TrustZone to shut it down\n", step, why);
 	if (!leaving) {
 		link_stop();
 	}
 	stopped_by_its_word = dsp_ask_to_stop(leaving ? 2000 : 5000);
-	result = scm("to shut the audio DSP down", SCM_PAS_SHUTDOWN, SCM_ONE_VALUE, PAS_ADSP, 0, 0, &answer);
+	result = scm("to shut the DSP down", SCM_PAS_SHUTDOWN, SCM_ONE_VALUE, PAS_ADSP, 0, 0, &answer);
 	if (result != 0 || answer != 0) {
-		printf("adsp: %u: TRUSTZONE DOES NOT SHUT THE AUDIO DSP DOWN: the call returns %d, its answer is %#llx\n", step, result,
+		printf("adsp: %u: TRUSTZONE DOES NOT SHUT THE DSP DOWN: the call returns %d, its answer is %#llx\n", step, result,
 		    answer);
 		return false;
 	}
-	printf("adsp: %u: THE AUDIO DSP IS SHUT DOWN\n", step);
+	printf("adsp: %u: THE DSP IS SHUT DOWN\n", step);
 	need(&ipcc);
 	wr(ipcc.base + IPCC_DISABLE, IPCC_LPASS << 16 | IPCC_SMP2P);
 	wr(ipcc.base + IPCC_DISABLE, IPCC_LPASS << 16 | IPCC_GLINK);   /* (both of the two step 7 listened for) */
 	doorbells();
 	dsp_started = false;
-	mailbox_send("{class: image, res: load_state, name: adsp, val: off}");
+	mailbox_send("{class: image, res: load_state, name: " DSP_NAME ", val: off}");
 	if (rails_asked) {
 		rails(0);
 		rails_asked = false;
@@ -1200,12 +1216,12 @@ step_header(void)
 	}
 	if (dsp_words(&words)) {
 		show_words("the DSP has left words in the shared memory", &words);
-		announce("ask TrustZone to shut down an audio DSP that a kernel before this one may have left running");
+		announce("ask TrustZone to shut down a DSP that a kernel before this one may have left running");
 		if (!dsp_shutdown("it may be running")) {
 			return false;
 		}
-		if (!stopped_by_its_word && !option("adsp_again")) {
-			printf("adsp: %u: THE AUDIO DSP IS NOT STARTED AGAIN: it was shut down without having acknowledged a stop, and "
+		if (!stopped_by_its_word && !option(DSP_NAME "_again")) {
+			printf("adsp: %u: THE DSP IS NOT STARTED AGAIN: it was shut down without having acknowledged a stop, and "
 			    "with the Wi-Fi's DSP a start after that reset the phone (adsp_again=1 to try all the same)\n", step);
 			return false;
 		}
@@ -1213,7 +1229,7 @@ step_header(void)
 		printf("adsp: %u: the DSP has left nothing in the shared memory: it has not run since the phone was started\n", step);
 	}
 
-	announce("hand the image's header to TrustZone to check its signature (image 1), in a page of ours");
+	announce("hand the image's header to TrustZone to check its signature, in a page of ours");
 	if (kmem_alloc(kernel_map, &page, PAGE_SIZE, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 		printf("adsp: %u: no memory\n", step);
 		return false;
@@ -1221,14 +1237,14 @@ step_header(void)
 	memcpy((void *)page, image.header, image.header_size);
 	hakios_cache_flush(page, page + PAGE_SIZE);
 	hakios_barrier();
-	result = scm("to take the audio DSP's header", SCM_PAS_INIT_IMAGE, SCM_VALUE_AND_BUFFER, PAS_ADSP, kvtophys(page), 0, &answer);
+	result = scm("to take the DSP's header", SCM_PAS_INIT_IMAGE, SCM_VALUE_AND_BUFFER, PAS_ADSP, kvtophys(page), 0, &answer);
 	/* (TrustZone has taken its copy by the time the call returns: Linux's qcom_scm_pas_init_image() frees it then too) */
 	kmem_free(kernel_map, page, PAGE_SIZE);
 	if (result != 0 || answer != 0) {
 		printf("adsp: %u: TRUSTZONE DOES NOT TAKE THE HEADER: the call returns %d, its answer is %#llx\n", step, result, answer);
 		return false;
 	}
-	printf("adsp: %u: TRUSTZONE ACCEPTS THE AUDIO DSP'S SIGNATURE FROM THIS KERNEL\n", step);
+	printf("adsp: %u: TRUSTZONE ACCEPTS THE DSP'S SIGNATURE FROM THIS KERNEL\n", step);
 
 	announce("tell TrustZone where the image will be");
 	result = scm("where the image will be", SCM_PAS_MEM_SETUP, SCM_THREE_VALUES, PAS_ADSP, ADSP_MEMORY, image.size, &answer);
@@ -1264,7 +1280,7 @@ step_image(void)
 	if (image.segments == 0) {
 		return false;
 	}
-	announce("put the image's segments into the audio DSP's memory (memory of nobody's until TrustZone starts the DSP), "
+	announce("put the image's segments into the DSP's memory (memory of nobody's until TrustZone starts the DSP), "
 	    "with zeroes where a segment is longer than its file, and read them back");
 	dsp_memory = (volatile uint64_t *)ml_io_map_unmappable(ADSP_MEMORY, ADSP_MEMORY_SIZE, VM_WIMG_WCOMB);
 	if (!dsp_memory) return false;
@@ -1378,7 +1394,7 @@ step_our_item(void)
 	struct smp2p ours;
 	uint32_t cacheline = 0, size = 0, partition, name[4] = { 0 };
 
-	announce("look for an SMP2P item of ours (429) in our partition with the audio DSP, make it if there is none, and fill it in");
+	announce("look for an SMP2P item of ours in our partition with the DSP, make it if there is none, and fill it in");
 	partition = smem_partition(SMEM_US, SMEM_ADSP, &cacheline, &size);
 	if (partition == 0 || !smem_peek(partition, &header, sizeof(header))) {
 		printf("adsp: %u: there is no such partition\n", step);
@@ -1451,10 +1467,12 @@ step_start(void)
 		printf("adsp: %u: the image is not in place\n", step);
 		return false;
 	}
+#ifndef HAKIOS_SLPI
 	PE_parse_boot_argn("adsp_wait", &wait_seconds, sizeof(wait_seconds));
+#endif
 	bzero(&last, sizeof(last));
 	have = dsp_words(&last);
-	announce("listen for the audio DSP's doorbells, ask RPMh for its rails, tell the always-on processor that its image is "
+	announce("listen for the DSP's doorbells, ask RPMh for its rails, tell the always-on processor that its image is "
 	    "loaded, and ask TrustZone to authenticate the image and let the DSP out of reset");
 	need(&ipcc);
 	for (unsigned i = 0; i < 8 && (rang = rd(ipcc.base + IPCC_RECEIVED)) != IPCC_NOBODY && rang >> 16 == IPCC_LPASS; i++) {
@@ -1469,20 +1487,20 @@ step_start(void)
 		return false;
 	}
 	rails_asked = true;
-	if (!mailbox_send("{class: image, res: load_state, name: adsp, val: on}")) {
+	if (!mailbox_send("{class: image, res: load_state, name: " DSP_NAME ", val: on}")) {
 		rails(0);
 		rails_asked = false;
 		lck_mtx_unlock(&dsp_lock);
 		return false;
 	}
-	result = scm("to authenticate the audio DSP's image and start it", SCM_PAS_AUTH_AND_RESET, SCM_ONE_VALUE, PAS_ADSP, 0, 0,
+	result = scm("to authenticate the DSP's image and start it", SCM_PAS_AUTH_AND_RESET, SCM_ONE_VALUE, PAS_ADSP, 0, 0,
 	    &answer);
 	doorbell.since = started = now_us();
 	image_written = false;
 	if (result != 0 || answer != 0) {
-		printf("adsp: %u: TRUSTZONE DOES NOT START THE AUDIO DSP: the call returns %d, its answer is %#llx\n", step, result,
+		printf("adsp: %u: TRUSTZONE DOES NOT START THE DSP: the call returns %d, its answer is %#llx\n", step, result,
 		    answer);
-		mailbox_send("{class: image, res: load_state, name: adsp, val: off}");
+		mailbox_send("{class: image, res: load_state, name: " DSP_NAME ", val: off}");
 		rails(0);
 		rails_asked = false;
 		lck_mtx_unlock(&dsp_lock);
@@ -1490,7 +1508,7 @@ step_start(void)
 	}
 	dsp_started = true;
 	lck_mtx_unlock(&dsp_lock);
-	printf("adsp: %u: TRUSTZONE HAS AUTHENTICATED THE IMAGE AND LET THE AUDIO DSP OUT OF RESET; watching for %u s\n", step,
+	printf("adsp: %u: TRUSTZONE HAS AUTHENTICATED THE IMAGE AND LET THE DSP OUT OF RESET; watching for %u s\n", step,
 	    wait_seconds);
 	limit = started + wait_seconds * 1000000ull;
 	for (;;) {
@@ -1515,7 +1533,7 @@ step_start(void)
 			if ((state & DSP_READY) && ready_at == 0) {
 				ready_at = now;
 				limit = now + 3000000ull;
-				printf("adsp: %u: THE AUDIO DSP SAYS IT IS UP: \"slave-kernel\" says %#x, %llu.%03llu ms after TrustZone started "
+				printf("adsp: %u: THE DSP SAYS IT IS UP: \"slave-kernel\" says %#x, %llu.%03llu ms after TrustZone started "
 				    "it\n", step, state, (now - started) / 1000, (now - started) % 1000);
 			}
 			if ((state & DSP_HANDOVER) && !handed_over) {
@@ -1530,7 +1548,7 @@ step_start(void)
 				lck_mtx_unlock(&dsp_lock);
 			}
 			if (state & DSP_FATAL) {
-				printf("adsp: %u: THE AUDIO DSP SAYS IT HAS GIVEN UP\n", step);
+				printf("adsp: %u: THE " DSP_LABEL " SAYS IT HAS GIVEN UP\n", step);
 				show_crash_reason();
 				break;
 			}
@@ -1541,7 +1559,7 @@ step_start(void)
 	    (now_us() - started) / 1000, doorbell.glink, doorbell.smp2p);
 	show_partition();
 	if (our_item != 0 && smem_peek(our_item, &words, sizeof(words))) {
-		show_words("our item (429) now", &words);
+		show_words("our item now", &words);
 	}
 	{
 		/* (what is at the bottom of our partition, entry by entry, as it is now) */
@@ -1568,7 +1586,7 @@ step_start(void)
 		return false;
 	}
 	if (ready_at == 0) {
-		printf("adsp: %u: %s\n", step, spoke ? "THE AUDIO DSP RUNS BUT HAS NOT SAID \"UP\"" : "NOT A WORD FROM THE AUDIO DSP");
+		printf("adsp: %u: %s\n", step, spoke ? "THE DSP RUNS BUT HAS NOT SAID \"UP\"" : "NOT A WORD FROM THE DSP");
 		show_crash_reason();
 	}
 	return ready_at != 0;
@@ -1596,7 +1614,13 @@ struct glink_packet {
  * carries APR, the audio services' own protocol (below; Android's apr_tal_rpmsg.c asks for no
  * particular intents: what the DSP sends there is a few hundred bytes, up to a few kilobytes).
  */
-enum { CHANNEL_QRTR, CHANNEL_APR, CHANNEL_PMIC, CHANNEL_FASTRPC, CHANNELS };
+enum {
+	CHANNEL_QRTR,
+#ifndef HAKIOS_SLPI
+	CHANNEL_APR, CHANNEL_PMIC, CHANNEL_FASTRPC,
+#endif
+	CHANNELS
+};
 
 struct glink_channel {
 	const char *name;
@@ -1634,11 +1658,13 @@ static struct {
 } glink = {
 	.channel = {
 		[CHANNEL_QRTR] = { .name = "IPCRTR", .ours = 1, .intents = { { 0x800, 5 }, { 0x2000, 3 }, { 0x4400, 2 } } },
+#ifndef HAKIOS_SLPI
 		[CHANNEL_APR] = { .name = "apr_audio_svc", .ours = 2, .intents = { { 0x200, 8 }, { 0x1000, 4 }, { 0x2000, 2 } } },
 		/* the battery manager's (battmgr below): answers of a few dozen bytes, a name of 128 */
 		[CHANNEL_PMIC] = { .name = "PMIC_RTR_ADSP_APPS", .ours = 3, .intents = { { 0x200, 6 }, { 0x1000, 2 }, { 0, 0 } } },
 		/* FastRPC's (board/fastrpc.c): its answers are 16 bytes each, a context and a value */
 		[CHANNEL_FASTRPC] = { .name = "fastrpcglink-apps-dsp", .ours = 4, .intents = { { 0x40, 16 }, { 0x200, 2 }, { 0, 0 } } },
+#endif
 	},
 };
 
@@ -2449,6 +2475,7 @@ qrtr_close(struct hakios_qrtr_port *port)
 static const struct hakios_qrtr_ops qrtr_ops = { .open = qrtr_open, .send = qrtr_send, .lookup = qrtr_lookup, .close = qrtr_close };
 
 /* The audio DSP's QRTR for the rest of the kernel: NULL until the link is up (sys/board/qrtr.h). */
+#ifndef HAKIOS_SLPI
 const struct hakios_qrtr_ops *
 hakios_adsp_qrtr(void)
 {
@@ -2948,6 +2975,8 @@ battmgr_stop(void)
 	}
 }
 
+#endif /* audio clients */
+
 /* ---- the link's thread ----------------------------------------------------------------------------- */
 
 static volatile bool link_wanted, link_runs;
@@ -2978,7 +3007,7 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 				lck_mtx_lock(&glink_lock);
 				glink.given_up = true;
 				lck_mtx_unlock(&glink_lock);
-				printf("adsp: link: THE AUDIO DSP SAYS IT HAS GIVEN UP (\"slave-kernel\" = %#x)\n", dsp_state(&words));
+				printf("adsp: link: THE " DSP_LABEL " SAYS IT HAS GIVEN UP (\"slave-kernel\" = %#x)\n", dsp_state(&words));
 				show_crash_reason();
 			}
 		}
@@ -3005,12 +3034,14 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 				lck_mtx_lock(&qrtr_calling);
 				qrtr_input(packet->data, packet->length);
 				lck_mtx_unlock(&qrtr_calling);
+#ifndef HAKIOS_SLPI
 			} else if (from == CHANNEL_PMIC) {
 				battmgr_input(packet->data, packet->length);
 			} else if (from == CHANNEL_FASTRPC) {
 				hakios_fastrpc_input(packet->data, packet->length);
 			} else {
 				apr_input(packet->data, packet->length);
+#endif
 			}
 			kfree_data(packet, sizeof(*packet) + packet->length);
 		}
@@ -3032,9 +3063,8 @@ link_stop(void)
 		for (unsigned ms = 0; ms < 2000 && link_runs; ms++) {
 			sleep_ms(1);
 		}
-		printf("adsp: link: %s; GLINK said %u and heard %u messages, QRTR sent %u and received %u datagrams, APR %u and %u "
-		    "packets; its doorbells heard: GLINK %u, SMP2P %u\n", link_runs ? "THE THREAD DOES NOT END" : "down", glink.said,
-		    glink.heard, qrtr_out, qrtr_in, apr_out, apr_in, doorbell.glink, doorbell.smp2p);
+		printf("adsp: link: %s; GLINK said %u and heard %u messages, QRTR sent %u and received %u datagrams; its doorbells heard: GLINK %u, SMP2P %u\n", link_runs ? "THE THREAD DOES NOT END" : "down", glink.said,
+		    glink.heard, qrtr_out, qrtr_in, doorbell.glink, doorbell.smp2p);
 	}
 	lck_mtx_lock(&glink_lock);
 	glink.up = false;
@@ -3063,7 +3093,7 @@ step_queues(void)
 	struct glink_message message;
 	uint32_t head, tail;
 
-	announce("find GLINK's descriptor and the two queues, and read what the audio DSP has put into its own");
+	announce("find GLINK's descriptor and the two queues, and read what the DSP has put into its own");
 	if (!glink_find()) {
 		printf("adsp: %u: GLINK's items are not all there, or not of a shape this knows (descriptor %#x, ours %#x of %u bytes, "
 		    "the DSP's %#x of %u)\n", step, glink.descriptor, glink.ours, glink.ours_size, glink.theirs, glink.theirs_size);
@@ -3109,7 +3139,7 @@ step_link(void)
 		printf("adsp: %u: the link's thread from before has not ended: GLINK is not taken up again\n", step);
 		return false;
 	}
-	announce("take up GLINK with the audio DSP: our version, then whatever its messages call for; a thread of ours listens "
+	announce("take up GLINK with the DSP: our version, then whatever its messages call for; a thread of ours listens "
 	    "from here on, every millisecond");
 	snprintf(last_write, sizeof(last_write), "step %u took up GLINK", step);
 	lck_mtx_lock(&glink_lock);
@@ -3123,8 +3153,10 @@ step_link(void)
 		channel->theirs = channel->our_intent_count = channel->openings = 0;
 		bzero(channel->their_intents, sizeof(channel->their_intents));
 	}
+#ifndef HAKIOS_SLPI
 	apr_in = apr_out = 0;
 	audio_up = false;
+#endif
 	bzero(glink.others, sizeof(glink.others));
 	glink.trace = 60;
 	glink.up = true;
@@ -3143,10 +3175,15 @@ step_link(void)
 		sleep_ms(1);
 	}
 	sleep_ms(50);
+#ifdef HAKIOS_SLPI
+	printf("slpi: GLINK after %llu ms, IPCRTR %s\n", (now_us() - began) / 1000,
+	    glink.channel[CHANNEL_QRTR].open ? "open" : "closed");
+#else
 	printf("adsp: %u: %llu ms after our version: versions %s (features %#x); the channel \"IPCRTR\" is %s, \"apr_audio_svc\" %s; "
 	    "the DSP also opened \"%s\" \"%s\" \"%s\" \"%s\"\n", step, (now_us() - began) / 1000, glink.agreed ? "agreed" :
 	    "NOT AGREED", glink.features, glink.channel[CHANNEL_QRTR].open ? "OPEN" : "NOT OPEN",
 	    glink.channel[CHANNEL_APR].open ? "OPEN" : "NOT OPEN", glink.others[0], glink.others[1], glink.others[2], glink.others[3]);
+#endif
 	return glink.channel[CHANNEL_QRTR].open;
 }
 
@@ -3161,7 +3198,9 @@ step_qrtr(void)
 		return false;
 	}
 	/* boot-arg adsp_listen=N: for how many seconds (default 3) the services the DSP tells of are written down */
+#ifndef HAKIOS_SLPI
 	PE_parse_boot_argn("adsp_listen", &listen_seconds, sizeof(listen_seconds));
+#endif
 	announce("listen to QRTR on the channel: the DSP's hello (answered from the link's thread), and the services it tells of");
 	for (unsigned ms = 0; ms < listen_seconds * 1000; ms++) {
 		sleep_ms(1);
@@ -3176,6 +3215,12 @@ step_qrtr(void)
 }
 
 /* ---- step 11: APR ---------------------------------------------------------------------------------- */
+
+#ifndef HAKIOS_SLPI
+extern void hakios_slpi_start(void);
+extern void hakios_slpi_stop(void);
+extern void hakios_slpi_quiesce(void);
+static uint32_t last_step;
 
 static bool
 step_apr(void)
@@ -3249,8 +3294,9 @@ steps_over(uint32_t done)
 void
 hakios_adsp_stop(void)
 {
+	hakios_slpi_stop();
 	battmgr_stop();
-	hakios_ssc_dsp_down();                 /* (the sensors' streams stopped and their port given back first) */
+	if (!hakios_board_has(HAKIOS_HAS_SLPI)) hakios_ssc_dsp_down();
 	hakios_fastrpc_dsp_down();             /* (and the sensors' domain no longer served) */
 	hakios_sound_dsp_down();               /* the amplifiers, the stream and the port first, while the DSP still listens */
 	hakios_mic_dsp_down();                 /* ... and the microphones' path: its stream, its votes and clocks, the codec */
@@ -3276,6 +3322,7 @@ hakios_adsp_stop(void)
 void
 hakios_adsp_quiesce(void)
 {
+	hakios_slpi_quiesce();
 	hakios_sound_quiesce();                /* the amplifiers off, whatever the DSP's state */
 	if (!dsp_started) {
 		return;
@@ -3324,8 +3371,22 @@ whole_thread(__unused void *parameter, __unused wait_result_t result)
 		if (audio_up) hakios_sound_dsp_up();         /* (boot-arg sound=N: the speakers' path, board/sound.c) */
 		if (audio_up) hakios_mic_dsp_up();           /* (boot-arg mic=N: the microphones' path, board/mic.c) */
 		battmgr_start();                /* (how the battery is, from the DSP; battmgr=0: not asked) */
-		hakios_fastrpc_dsp_up();        /* (boot-arg sensors=1: its sensors' domain served its files: board/fastrpc.c) */
-		hakios_ssc_dsp_up(&qrtr_ops);   /* (boot-arg sensors=1: the motion sensors, from its sensor hub: board/ssc.c) */
+		if (hakios_board_has(HAKIOS_HAS_SLPI)) {
+			/* The ADSP FastRPC client assumes the sensors share its
+			 * domain. A separate sensor DSP must use its own link. */
+			/* boot-arg slpi=1: start a separate sensor DSP after ADSP hands over its rails. */
+			uint32_t sensor = 0;
+			if (PE_parse_boot_argn("slpi", &sensor, sizeof(sensor)) && sensor == 1) {
+				if (rails_asked) {
+					tell("slpi: no ADSP rail handover, skipping start\n");
+				} else {
+					hakios_slpi_start();
+				}
+			}
+		} else {
+			hakios_fastrpc_dsp_up();
+			hakios_ssc_dsp_up(&qrtr_ops);
+		}
 	} else {
 		tell("adsp: THE AUDIO DSP DID NOT COME UP: step %u failed (%s); see the kernel's own log for the steps\n", step + 1,
 		    last_write);
@@ -3401,3 +3462,5 @@ hakios_adsp_init(void)
 	}
 	printf("adsp: the system goes on starting\n");
 }
+
+#endif /* ADSP */

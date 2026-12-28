@@ -67,6 +67,7 @@ enum {
 	                                         * FT6x36 ...) on I2C, wired as touch-i2c { } says (board/ft5x06.c) */
 	HAKIOS_HAS_BLUETOOTH_WCN6750 = 1u << 22, /* a WCN6750's Bluetooth on serial engine 7 of the first QUP, BT_EN on pin 85,
 	                                         * as redwood has it (board/bt_wcn6750.c, board/bt_host.c) */
+	HAKIOS_HAS_SLPI         = 1u << 23,     /* separate sensor DSP with a PAS image and its own SMEM partition */
 	HAKIOS_HAS_CPUFREQ_SCMI = 1u << 16,     /* CPU performance queries via SCMI */
 };
 
@@ -370,6 +371,11 @@ struct hakios_board {
 		bool positive_charging;        /* gauge reports current into the cell as positive */
 		uint32_t charge_counter_divisor;        /* the battery manager's charge counter, in this many parts of a uAh */
 	} adsp;
+
+	/* Separate sensor DSP. Firmware lives beside adsp.mdt. */
+	struct {
+		uint32_t memory, memory_size;
+	} slpi;
 
 	/* the microphones' codec (board: mic { }) */
 	struct {

@@ -17,6 +17,7 @@
 	// loader { }
 	// buttons-pmic    power and volume keys on the PMIC through the SPMI arbiter (buttons=1); needs buttons { },
 	// and spmi { } in the SoC file
+	// slpi            separate sensor DSP on PAS 12, after the audio DSP (adsp=1 slpi=1)
 	// adsp            the audio DSP: sound, and the battery manager behind it (adsp=1); needs adsp { }
 	// display-scan    a command-mode panel: frames are written ahead of its readout, read from the DSI
 	// interface's counters (fb_scan); needs intf1 in the SoC file's display { }
@@ -231,6 +232,13 @@
 		// channel-mask = <1>;         // optional pair: actual torch channels observed in Android
 		// max-ua = <125000>;          // per LED, in steps of 12500, never the flash rating
 		// alarm = <0x20a>;             // qcom,temp-alarm@a00 of the same PMIC
+	// };
+
+	// For "slpi", only for a separate sensor DSP on SMEM host 3,
+	// SMP2P 481/430 and IPCC client 4. Put slpi.mdt and slpi.bNN beside ADSP.
+	// slpi {
+		// memory = <0x90000000>;       // remoteproc-slpi memory-region
+		// memory-size = <0x01000000>;
 	// };
 
 	// The audio DSP, for the feature "adsp".

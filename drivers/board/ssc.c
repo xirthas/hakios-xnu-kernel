@@ -1,7 +1,7 @@
 /*
  * The phone's sensors, from Qualcomm's sensor hub (SSC, "Snapdragon Sensor Core"): boot-arg sensors=1, with the
- * audio DSP up (adsp=1), on whose router the hub is QMI service 400. The hub knows them once its sensors' domain has
- * read its registry from us (board/fastrpc.c).
+ * audio DSP up (adsp=1). QMI service 400 lives on its router or on a separate sensor DSP (slpi=1).
+ * Reading the registry via board/fastrpc.c currently works only in the audio DSP domain.
  *
  * On this phone (redwood) the accelerometer and gyroscope (Bosch BMI3x0), the magnetometer and the rest hang on a bus
  * of the DSP's own; the application processor reaches them only through the hub, as Android does (sensors.ssc.so).
@@ -938,7 +938,7 @@ ssc_thread(__unused void *parameter, __unused wait_result_t result)
 		sleep_ms(10);
 	}
 	if (ssc.peer == 0) {
-		tell("ssc: no sensor hub (service %u) on the audio DSP's router after %u ms: no sensors\n", QMI_SSC, waited * 10);
+		tell("ssc: no sensor hub (service %u) on the DSP's router after %u ms: no sensors\n", QMI_SSC, waited * 10);
 		goto out;
 	}
 	/*
@@ -999,7 +999,7 @@ hakios_ssc_dsp_up(const struct hakios_qrtr_ops *transport)
 	ssc.transport = transport;
 	ssc.port = transport->open(ssc_receive, ssc_server, NULL);
 	if (ssc.port == NULL || transport->lookup(ssc.port, QMI_SSC, 1, 0) != 0) {
-		tell("ssc: no port on the audio DSP's router: no sensors\n");
+		tell("ssc: no port on the DSP's router: no sensors\n");
 		return;
 	}
 	ssc.motion.version = HAKIOS_MOTION_VERSION;
