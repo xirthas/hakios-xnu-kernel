@@ -58,6 +58,12 @@ class LogCheck(unittest.TestCase):
         self.assertRegex(said, r'Buttons +said +buttons: next: ')
         self.assertNotIn('GPU', said, 'a part that said nothing is not listed')
 
+    def test_battery_failure_counter(self):
+        for count, state in ((0, 'ok'), (1, 'STOPPED'), (10, 'STOPPED')):
+            line = f'battery: SOC=70%, V=4078 mV (12 reads, {count} failed)'
+            self.assertEqual(logcheck.states(line)[1]['Battery'][0], state)
+        self.assertEqual(logcheck.states('battery: query failed')[1]['Battery'][0], 'STOPPED')
+
     def test_a_run_that_did_not(self):
         code, said = run(BAD)
         self.assertEqual(code, 1)

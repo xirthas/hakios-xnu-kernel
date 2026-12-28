@@ -57,7 +57,8 @@ PARTS = [
     ('Memory bandwidth', 'ddr', [r'memory bandwidth vote \d+ on'], [r'no vote']),
     ('Temperature', 'thermal', [r'trip \d'], [r'does not hold', r'answered before (is|are) silent']),
     ('Brightness', 'backlight', [r'brightness'], [r'reports an error', r'switched off: no more']),
-    ('Battery', 'battery', [r'%'], [r'failed']),
+    # Normal polling ends in "(N reads, 0 failed)". A nonzero count or a failed operation still matters.
+    ('Battery', 'battery', [r'\bSOC=\d+%.*\b0 failed\b', r'\bSOC=\d+%'], [r'(?<!\b0 )\bfailed\b']),
 ]
 PANIC = re.compile(r'panic\(cpu \d+ caller|^panic:|Kernel panic|Debugger called: <panic>')
 
