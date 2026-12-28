@@ -671,7 +671,10 @@ sample_event(unsigned s, uint64_t hub_time, const uint8_t *data, size_t length)
 	if (s == HAKIOS_MOTION_LIGHT) {
 		long long millilux = milli(v[0]);
 
-		hakios_als_report(millilux < 0 ? 0 : millilux > 0xffffffffll ? 0xffffffffu : (uint32_t)millilux, "stk3a5x");
+		/* The backlight keeps this pointer. Use SSC's persistent attribute
+		 * storage, since different sensors implement ambient_light. */
+		const char *source = ssc.sensor[s].name[0] ? ssc.sensor[s].name : kinds[s].type;
+		hakios_als_report(millilux < 0 ? 0 : millilux > 0xffffffffll ? 0xffffffffu : (uint32_t)millilux, source);
 	}
 	if (count <= 2 && s == HAKIOS_MOTION_PROXIMITY) {
 		tell("ssc: proximity %u: %s (reading %u)\n", count, v[0] ? "near" : "far", v[1]);
