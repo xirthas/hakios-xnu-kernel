@@ -99,4 +99,42 @@ mdt_header_whole(const uint8_t *header, uint32_t count, uint64_t size, uint32_t 
 	       MDT_ELF_HEADER + (uint64_t)MDT_SEGMENT * count + found.file_size == size;
 }
 
+/* Split PIL files may put the certificate last in the original ELF. Its
+ * offset then describes the unsplit image. The MDT still contains exactly
+ * the table and that certificate. Never change the bytes passed to PAS. */
+static inline bool
+mdt_split_header(const uint8_t *header, uint32_t count, uint64_t size, uint32_t *hashes)
+{
+	struct elf_segment first, last, part;
+
+	if (mdt_header_whole(header, count, size, hashes)) return true;
+	mdt_segment(header, 0, &first);
+	mdt_segment(header, count - 1, &last);
+	if (!*hashes || !MDT_HASH(last.flags) || last.type || first.type || first.offset ||
+	    first.file_size != MDT_ELF_HEADER + count * MDT_SEGMENT ||
+	    size != (uint64_t)first.file_size + *hashes) return false;
+	for (uint32_t i = 0; i + 1 < count; i++) {
+		mdt_segment(header, i, &part);
+		if ((uint64_t)part.offset + part.file_size > last.offset) return false;
+	}
+	return true;
+}
+
+/* Linux mdt_loader uses the lowest load address as the origin only when
+ * the firmware explicitly requests relocation (QCOM_MDT_RELOCATABLE). */
+static inline uint32_t
+mdt_origin(const uint8_t *header, uint32_t count, uint32_t base)
+{
+	struct elf_segment part;
+	uint32_t lowest = ~0u, flags = 0;
+
+	for (uint32_t i = 0; i < count; i++) {
+		mdt_segment(header, i, &part);
+		if (!mdt_loaded(&part)) continue;
+		if (part.paddr < lowest) lowest = part.paddr;
+		flags |= part.flags;
+	}
+	return (flags & (1u << 27)) ? lowest : base;
+}
+
 #endif /* HAKIOS_MDT_H */

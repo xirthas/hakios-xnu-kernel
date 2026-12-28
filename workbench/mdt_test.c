@@ -172,6 +172,18 @@ whole(void)
 	hashes_at(1, TABLE_END(4), 200);
 	hashes_at(2, TABLE_END(4), 200);
 	CHECK(!mdt_header_whole(file, 4, size, &hashes), "two blocks of hashes");
+	size = header(4, 200);
+	segment(0, 0, 0, 0, TABLE_END(4), 0);
+	segment(1, MDT_LOAD, 0, 0x90000000, 13, 15);
+	segment(2, MDT_LOAD, 0, 0x90001000, 0, 4096);
+	hashes_at(3, 0x3000, 200);
+	CHECK(mdt_split_header(file, 4, size, &hashes), "hashes packed from the end of the split ELF");
+	CHECK(!mdt_split_header(file, 4, size - 1, &hashes), "truncated split metadata");
+	CHECK(mdt_origin(file, 4, 0x80000000) == 0x80000000, "fixed addresses are not moved");
+	segment(2, MDT_LOAD, 1u << 27, 0x90001000, 0, 4096);
+	CHECK(mdt_origin(file, 4, 0x80000000) == 0x90000000, "relocate against the lowest address");
+	hashes_at(3, 1, 200);
+	CHECK(!mdt_split_header(file, 4, size, &hashes), "hashes overlap the first segment");
 	size = header(4, 0);
 	hashes_at(1, TABLE_END(4), 0);
 	CHECK(!mdt_header_whole(file, 4, size, &hashes), "a block of hashes of no bytes");
