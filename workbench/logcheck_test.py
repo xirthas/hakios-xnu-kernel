@@ -58,6 +58,17 @@ class LogCheck(unittest.TestCase):
         self.assertRegex(said, r'Buttons +said +buttons: next: ')
         self.assertNotIn('GPU', said, 'a part that said nothing is not listed')
 
+    def test_sensor_registry_and_streams(self):
+        log = ("slpi: SLPI UP AND LINKED, node 9, 8 services\n"
+               "fastrpc: the sensors' domain served for 2600 calls: 710 files opened, 564 reads, 0 not here, 300 refused\n"
+               "ssc: the sensor hub is there (node 9 port 12)\n")
+        states = logcheck.states(log)[1]
+        self.assertEqual(states['FastRPC'][0], 'ok')
+        self.assertEqual(states['SSC'][0], 'said')
+        states = logcheck.states(log + 'ssc: gyroscope sample 1: 0.000 0.000 0.000\nslpi: stop ack 0, PAS shutdown ok')[1]
+        self.assertEqual(states['SSC'][0], 'ok')
+        self.assertEqual(states['Sensor DSP'][0], 'STOPPED')
+
     def test_battery_failure_counter(self):
         for count, state in ((0, 'ok'), (1, 'STOPPED'), (10, 'STOPPED')):
             line = f'battery: SOC=70%, V=4078 mV (12 reads, {count} failed)'
