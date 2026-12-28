@@ -255,6 +255,9 @@ struct hakios_board {
 		uint8_t reset;                  /* high: the chip runs */
 		uint8_t interrupt;              /* low when the chip has something to say (only looked at) */
 		uint8_t f0_calibration;         /* what Android's driver found for this motor's resonance (its trim register) */
+		uint8_t keep_f0;                /* retain the boot firmware's per-start trim instead of writing one */
+		const char *firmware;           /* RAM bank in /fw, NULL for aw8697_haptic.bin */
+		uint8_t loop_waveform;          /* first non-tap waveform, 0 for the original bank's 11 */
 	} haptic;
 
 	/*

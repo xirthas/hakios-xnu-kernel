@@ -18,6 +18,10 @@
  *              eleven of them, 1..10 short (Android's effects 0..9), 11 the one looped for a
  *              vibration of some length
  *
+ * The numbers above describe the original bank. Other boards may select a RAM file, the
+ * first non-tap (loop) waveform, and the boot firmware's trim in haptic { }. RAM playback
+ * stays in boost bypass. The continuous-drive mode is never requested here.
+ *
  * Nothing here is done unless a boot-arg asks for it:
  *
  *   haptic=1   a look, reading only: the pins, and whether the chip answers (its ID and registers,
@@ -90,6 +94,8 @@ static vm_offset_t tlmm;
 static uint32_t level;
 static bool broken, released, leaving;
 static uint32_t tap_gain;                       /* haptic_tap_gain=: every tap's gain, 0 for gain_for()'s */
+static unsigned short_waveforms;               /* tap entries present in the checked file */
+static unsigned loop_waveform = 11;             /* Android's bank layout varies between actuators */
 static unsigned tap_waveform = 1;               /* the waveform a tap plays: 1, or with tap_gain the shortest */
 
 /* every line to the loader's log as well (and to the console when that may be written) */
@@ -397,6 +403,15 @@ unlock(bool open)
 static bool
 configure(void)
 {
+	bool keep = hakios_board()->haptic.keep_f0;
+	uint8_t trim = 0, after = 0;
+
+	/* Some boot firmware calibrates the actuator on every boot. Keep that
+	 * result in place, even if it differs from the last Android boot. */
+	if (keep && (!get(AW_TRIM_LRA, &trim) || trim > 0x3f)) {
+		give_up("invalid boot calibration");
+		return false;
+	}
 	say("haptic: Android's configuration is written\n");
 	for (unsigned i = 0; i < sizeof(android_config) / sizeof(android_config[0]); i++) {
 		if (!put(android_config[i][0], android_config[i][1])) {
@@ -412,11 +427,21 @@ configure(void)
 			return false;
 		}
 	}
-	if (!put(AW_TRIM_LRA, hakios_board()->haptic.f0_calibration)) {
+	if (!keep && !put(AW_TRIM_LRA, hakios_board()->haptic.f0_calibration)) {
 		(void)unlock(false);
 		return false;
 	}
-	return unlock(false) && healthy("after the configuration");
+	if (!unlock(false)) {
+		return false;
+	}
+	if (keep) {
+		if (!get(AW_TRIM_LRA, &after) || after != trim) {
+			give_up("boot calibration lost");
+			return false;
+		}
+		say("haptic: kept boot trim 0x%02x\n", trim);
+	}
+	return healthy("after the configuration");
 }
 
 static uint32_t states_seen;           /* the GLBRD5 states seen by the last wait, a bit each */
@@ -455,16 +480,15 @@ wait_standby(unsigned ms)
 }
 
 /*
- * With haptic_tap_gain=: the shortest of Android's short waveforms (1..10; the first of them on a tie) for every
+ * With haptic_tap_gain=: the shortest of Android's short waveforms (before the loop; first on a tie) for every
  * tap. The RAM's contents begin with a version byte, then each waveform's start and end address, two bytes each.
  */
 static void
-choose_tap(const uint8_t *file, uint64_t size, uint32_t base)
+choose_tap(const uint8_t *file)
 {
-	uint32_t first = (uint32_t)(file[5] << 8 | file[6]), shortest = 0;
-	unsigned count = first > base ? (first - base - 1) / 4 : 0;
+	uint32_t shortest = 0;
 
-	for (unsigned w = 1; w <= 10 && w <= count && 5 + 4ull * w <= size; w++) {
+	for (unsigned w = 1; w <= short_waveforms; w++) {
 		const uint8_t *entry = file + 5 + 4 * (w - 1);
 		uint32_t start = (uint32_t)(entry[0] << 8 | entry[1]), end = (uint32_t)(entry[2] << 8 | entry[3]);
 
@@ -487,25 +511,54 @@ static bool
 load_waveforms(void)
 {
 	uint64_t size = 0;
-	const uint8_t *file = hakios_wifi_file("aw8697_haptic.bin", &size);
-	uint32_t sum = 0, base, length;
+	const char *name = hakios_board()->haptic.firmware;
+	const uint8_t *file;
+	uint32_t sum = 0, base, length, first, count;
 	uint8_t address[2], back[64];
 
+	if (name == NULL) {
+		name = "aw8697_haptic.bin";
+	}
+	file = hakios_wifi_file(name, &size);
 	if (file == NULL || size < 8) {
-		say("haptic: no aw8697_haptic.bin in fw/ of the small image (fw-haptic/ when it is built)\n");
+		say("haptic: no %s in fw/ of the small image\n", name);
 		return false;
 	}
 	for (uint64_t i = 2; i < size; i++) {
 		sum += file[i];
 	}
 	if ((sum & 0xffff) != (uint32_t)(file[0] << 8 | file[1])) {
-		say("haptic: aw8697_haptic.bin does not add up (%#x, it says %#x): not loaded\n", sum & 0xffff, file[0] << 8 | file[1]);
+		say("haptic: %s does not add up (%#x, it says %#x): not loaded\n", name, sum & 0xffff, file[0] << 8 | file[1]);
 		return false;
 	}
 	base = (uint32_t)(file[2] << 8 | file[3]);
+	first = (uint32_t)(file[5] << 8 | file[6]);
+	/* Check the table before opening RAM. A valid checksum alone does not ensure
+	 * that a different actuator's bank contains the selected tap and loop. */
+	if (base >= 0x2000 || size - 4 > 0x2000u - base || /* RAMADDRH has five address bits */
+	    first <= base + 1 || (first - base - 1) % 4 || first - base >= size - 4) {
+		say("haptic: invalid waveform table in %s\n", name);
+		return false;
+	}
+	count = (first - base - 1) / 4;
 	length = (uint32_t)size - 4;
-	say("haptic: Android's waveforms: %u bytes from %#x on, %u waveforms\n", length, base, (unsigned)(((file[5] << 8 | file[6]) -
-	    base - 1) / 4));
+	say("haptic: Android's waveforms: %u bytes from %#x on, %u waveforms\n", length, base, count);
+	if (hakios_board()->haptic.loop_waveform) {
+		loop_waveform = hakios_board()->haptic.loop_waveform;
+	}
+	if ((level == 5 || hakios_board()->haptic.loop_waveform) && loop_waveform > count) {
+		say("haptic: %s lacks loop waveform %u\n", name, loop_waveform);
+		return false;
+	}
+	for (unsigned w = 0; w < count; w++) {
+		const uint8_t *entry = file + 5 + 4 * w;
+		uint32_t start = (uint32_t)(entry[0] << 8 | entry[1]), end = (uint32_t)(entry[2] << 8 | entry[3]);
+
+		if (start < first || start > end || end >= base + length) {
+			say("haptic: waveform %u outside %s\n", w + 1, name);
+			return false;
+		}
+	}
 	if (!wait_standby(250) || !put(AW_SYSCTRL3, (uint8_t)(android_regs[AW_SYSCTRL3] | 0x04))) {
 		give_up("the RAM could not be opened");
 		return false;
@@ -541,8 +594,9 @@ load_waveforms(void)
 		return false;
 	}
 	say("haptic: Android's waveforms are in the chip's RAM and read back as written\n");
+	short_waveforms = count < loop_waveform ? count : loop_waveform - 1;
 	if (tap_gain != 0) {
-		choose_tap(file, size, base);
+		choose_tap(file);
 	}
 	return healthy("after the waveforms");
 }
@@ -741,7 +795,7 @@ stop_waveform(void)
  * A tap's registers set beforehand, while the chip waits in standby: then the tap itself is one write
  * of the go bit (and of the gain, when it is not the last one), about 0.3 ms on this bus, where all of
  * start_waveform()'s writes, each read back, take some 4.5 ms. Nothing else writes them between taps;
- * a vibration (start_waveform(11, true, ...)) does, and they are set again once it is over.
+ * a vibration (start_waveform(loop_waveform, true, ...)) does, and they are set again once it is over.
  */
 static void
 stage_tap(void)
@@ -859,7 +913,7 @@ serve(void)
 				break;
 			}
 			if (active && quiet_us < tap_onset && now - since > TAP_US) {
-				if (stop_waveform() && healthy("before a vibration") && start_waveform(11, true, gain ? gain : 1)) {
+				if (stop_waveform() && healthy("before a vibration") && start_waveform(loop_waveform, true, gain ? gain : 1)) {
 					state = LOOP;
 					since = followed = now;
 					playing_gain = gain ? gain : 1;
@@ -868,8 +922,8 @@ serve(void)
 					heard_peak = 0;
 					if (taps + loops <= TOLD_EVENTS) {
 						wait_ms(4);
-						say("haptic: vibration %u: Darwin goes on playing (peak %u): Android's waveform 11 over and over at "
-						    "gain 0x%02x, %u ms at most; the chip's state %u\n", loops, peak, gain ? gain : 1,
+						say("haptic: vibration %u: Darwin goes on playing (peak %u): Android's waveform %u over and over at "
+						    "gain 0x%02x, %u ms at most; the chip's state %u\n", loops, peak, loop_waveform, gain ? gain : 1,
 						    HAPTIC_MAX_MS, chip_state());
 					}
 				}
@@ -947,7 +1001,15 @@ haptic_thread(__unused void *parameter, __unused wait_result_t result)
 	    level == 3 ? "the chip configured and its waveforms loaded, nothing played" : level == 4 ? "one effect played" :
 	    "the motor for Darwin");
 	show_pins();
+	if (hakios_board()->haptic.keep_f0) {
+		say("haptic: Android register comparisons use the original reference board, not this motor\n");
+	}
 	if (level >= 2 && !((rd(GPIO_CFG(PIN_RESET)) & CFG_OUTPUT) && (rd(GPIO_IO(PIN_RESET)) & 2))) {
+		/* Releasing reset would start this motor without its boot calibration. */
+		if (level >= 3 && hakios_board()->haptic.keep_f0) {
+			say("haptic: no boot calibration while reset is asserted; nothing played\n");
+			goto done;
+		}
 		/* (Android's driver: the pin low, 5 ms, high, and the chip ready for I2C 8 ms later) */
 		say("haptic: the reset is released: gpio%u low for 5 ms, then high\n", PIN_RESET);
 		reset_pin(false);
@@ -980,7 +1042,7 @@ haptic_thread(__unused void *parameter, __unused wait_result_t result)
 				uint32_t effect = 1;
 
 				PE_parse_boot_argn("haptic_effect", &effect, sizeof(effect));
-				if (effect < 1 || effect > 10) {
+				if (effect < 1 || effect > short_waveforms) {
 					effect = 1;     /* (the short ones only) */
 				}
 				(void)play_effect(effect);
@@ -989,6 +1051,7 @@ haptic_thread(__unused void *parameter, __unused wait_result_t result)
 			}
 		}
 	}
+done:
 	say("haptic: done\n");
 	thread_terminate(current_thread());
 }

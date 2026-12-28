@@ -140,7 +140,8 @@ BOARD_SCHEMA = {
     'thermal': {'floor_mhz': ([int], False)},
     'torch': {'flash': (int, True), 'alarm': (int, True)},
     'haptic': {'sda': (int, True), 'scl': (int, True), 'reset': (int, True), 'interrupt': (int, True),
-               'f0_calibration': (int, True)},
+               'f0_calibration': (int, False), 'keep_f0': (bool, False),
+               'firmware': (str, False), 'loop_waveform': (int, False)},
     'imu': {'sda': (int, True), 'scl': (int, True), 'interrupt': (int, True), 'address': (int, True),
             'full_scale': (int, True), 'mount': ([str], True)},
     'touch': {'serial_engine': (int, True), 'clocks': ([int], True), 'vote_register': (int, True), 'votes': ([int], True),
@@ -416,6 +417,10 @@ def features_text():
                            for section, keys in part.items()) or 'nothing' for part in (of_soc, of_board)]
         out.append(f'| `{feature}` | {cells[0]} | {cells[1]} | `{FEATURE_BOOTARGS.get(feature, "")}` |')
     out += ['',
+            'For an AW86927, set either `f0-calibration` or `keep-f0`. The latter requires boot firmware',
+            'to leave the chip out of reset with a calibrated trim. `firmware` names the RAM bank in `/fw`',
+            'and `loop-waveform` selects the repeating entry after the short taps (defaults `aw8697_haptic.bin` and 11).',
+            '',
             'For a fixed Goodix controller with two RPMh supplies, replace `analog_enable` and `vendor_pins`',
             'with `analog_supply` and `analog_millivolts`. Set `io_shared` if the display also needs the I/O rail.',
             '',
@@ -741,7 +746,13 @@ def load(problems=None):
             wires = [motor[key] for key in ('sda', 'scl', 'reset', 'interrupt')]
             if any(not 0 <= pin <= 255 for pin in wires) or len(set(wires)) != len(wires):
                 problems.add(f'{rel} [haptic]', 'sda, scl, reset and interrupt are four different pins of the SoC, 0 to 255')
-            if not 0 <= motor['f0_calibration'] <= 0x3f:
+            if ('f0_calibration' in motor) == motor.get('keep_f0', False):
+                problems.add(f'{rel} [haptic]', 'give either f0-calibration or keep-f0 for the motor')
+            if 'firmware' in motor and not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9._-]{0,62}', motor['firmware']):
+                problems.add(f'{rel} [haptic]', 'firmware must name one file below /fw')
+            if not 2 <= motor.get('loop_waveform', 11) <= 127:
+                problems.add(f'{rel} [haptic]', 'loop-waveform must follow at least one tap and fit in seven bits')
+            if not 0 <= motor.get('f0_calibration', 0) <= 0x3f:
                 problems.add(f'{rel} [haptic]', 'f0_calibration is the six bits of the chip\'s trim register')
         imu = data.get('imu')
         if imu is not None:
@@ -1171,8 +1182,14 @@ def table_text(socs, boards):
             out.append(f'\t\t.rtc = {{ .peripheral = {clock["peripheral"]:#05x}{name} }},')
         motor = board.get('haptic')
         if motor:
+            # A per-unit trim must not become a default for other motors of the same model.
+            extra = ', .keep_f0 = 1' if motor.get('keep_f0') else f', .f0_calibration = {motor["f0_calibration"]:#04x}'
+            if 'firmware' in motor:
+                extra += f', .firmware = "{motor["firmware"]}"'
+            if 'loop_waveform' in motor:
+                extra += f', .loop_waveform = {motor["loop_waveform"]}'
             out.append(f'\t\t.haptic = {{ .sda = {motor["sda"]}, .scl = {motor["scl"]}, .reset = {motor["reset"]}, '
-                       f'.interrupt = {motor["interrupt"]}, .f0_calibration = {motor["f0_calibration"]:#04x} }},')
+                       f'.interrupt = {motor["interrupt"]}{extra} }},')
         imu = board.get('imu')
         if imu:
             axis, sign = imu_mounting(imu['mount'])

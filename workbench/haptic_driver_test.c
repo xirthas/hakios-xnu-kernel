@@ -122,11 +122,12 @@ vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t size __unused) { return phys; 
  */
 static uint8_t waveforms[1024];
 static size_t waveforms_size;
+static const char *bank_name = "aw8697_haptic.bin";
 
 const uint8_t *
 hakios_wifi_file(const char *name, uint64_t *size)
 {
-	if (waveforms_size == 0 || strcmp(name, "aw8697_haptic.bin") != 0) {
+	if (waveforms_size == 0 || strcmp(name, bank_name) != 0) {
 		return NULL;
 	}
 	*size = waveforms_size;
@@ -713,6 +714,97 @@ a_vibration_for_darwin(void)
 	CHECK(device.reg[0x0a] == 11 && device.reg[0x12] == 0xf0, "waveform 11, until told to stop: %u %#x", device.reg[0x0a], device.reg[0x12]);
 }
 
+/* A shorter bank and a different trim for every motor of this model. */
+static void
+alternate_bank(unsigned count)
+{
+	static struct hakios_board other;
+
+	phone("phone-video", 0x9270);
+	other = *hakios_board();
+	other.haptic.firmware = bank_name = "alternate.bin";
+	other.haptic.keep_f0 = 1;
+	other.haptic.loop_waveform = 4;
+	found = &other;
+	model.cfg[RESET] = 1u << 9;
+	model.io[RESET] = 2;
+	pins_changed();
+	device.reg[0x79] = 0x23;
+	make_waveforms(count, 20);
+}
+
+static void
+short_bank(void)
+{
+	alternate_bank(4);
+	boot_args = "haptic=5";
+	hakios_haptic_init();
+	WAIT_FOR(logged("THE MOTOR PLAYS WHAT DARWIN PLAYS"), 20000);
+	CHECK(device.reg[0x79] == 0x23 && !register_written[0x79], "the motor's own trim");
+	darwin_plays(20000, 300);
+	WAIT_FOR(logged("haptic: vibration 1:"), 2000);
+	CHECK(logged("waveform 4 over and over") && device.reg[0x0a] == 4 && device.reg[0x12] == 0xf0,
+	    "the bank's loop, not the original bank's: %s", log_text);
+}
+
+static void
+loop_is_not_a_tap(void)
+{
+	alternate_bank(4);
+	boot_args = "haptic=4 haptic_effect=4";
+	hakios_haptic_init();
+	WAIT_FOR(logged("haptic: done"), 20000);
+	CHECK(waveforms_started == 1 && device.reg[0x0a] == 1 && device.reg[0x12] == 0, "one short tap");
+}
+
+static void
+bad_trim(void)
+{
+	alternate_bank(4);
+	device.reg[0x79] = 0x40;
+	boot_args = "haptic=4";
+	hakios_haptic_init();
+	WAIT_FOR(logged("haptic: done"), 20000);
+	CHECK(in_reset() && !register_written[0x79] && !register_written[0x42] && !waveforms_started,
+	    "no setup with an invalid trim: %s", log_text);
+}
+
+static void
+no_boot_trim(void)
+{
+	alternate_bank(4);
+	model.io[RESET] = 0;
+	pins_changed();
+	resets_released = 0;
+	boot_args = "haptic=4";
+	hakios_haptic_init();
+	WAIT_FOR(logged("haptic: done"), 20000);
+	CHECK(in_reset() && !resets_released && !waveforms_started, "never release an uncalibrated actuator");
+}
+
+static void
+missing_loop(void)
+{
+	alternate_bank(3);
+	boot_args = "haptic=5";
+	hakios_haptic_init();
+	WAIT_FOR(logged("haptic: done"), 20000);
+	CHECK(logged("lacks loop waveform") && !register_written[0x42] && !haptics_published, "no RAM or service");
+}
+
+static void
+outside_bank(void)
+{
+	alternate_bank(4);
+	/* Extend the last entry one byte past EOF and keep the checksum valid. */
+	waveforms[20]++;
+	waveforms[1]++;
+	boot_args = "haptic=4";
+	hakios_haptic_init();
+	WAIT_FOR(logged("haptic: done"), 20000);
+	CHECK(logged("waveform 4 outside") && !register_written[0x42] && !waveforms_started, "invalid bank: %s", log_text);
+}
+
 /* a write longer than the driver's own buffer (256 samples): taken a bufferful at a time, every sample counted, nothing read
  * past the buffer (the sanitizers' to see) */
 static void
@@ -926,6 +1018,9 @@ main(int argc, char **argv)
 		{ "waveforms_loaded", waveforms_loaded }, { "waveforms_do_not_add_up", waveforms_do_not_add_up },
 		{ "ram_reads_back_wrong", ram_reads_back_wrong },
 		{ "waveforms_too_short", waveforms_too_short }, { "waveforms_in_whole_pieces", waveforms_in_whole_pieces }, { "an_effect_played", an_effect_played },
+		{ "short_bank", short_bank }, { "loop_is_not_a_tap", loop_is_not_a_tap },
+		{ "no_boot_trim", no_boot_trim }, { "bad_trim", bad_trim },
+		{ "missing_loop", missing_loop }, { "outside_bank", outside_bank },
 		{ "the_last_short_effect", the_last_short_effect }, { "not_a_short_effect", not_a_short_effect },
 		{ "a_tap_for_darwin", a_tap_for_darwin }, { "a_vibration_for_darwin", a_vibration_for_darwin },
 		{ "a_vibration_that_does_not_stop", a_vibration_that_does_not_stop }, { "a_long_write", a_long_write },

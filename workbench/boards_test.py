@@ -955,6 +955,22 @@ class Generate(Sandbox):
         listed = re.findall(r'^\t\{ "(\w+)", "camera-[\w-]+\.tab"', driver, re.M)
         self.assertEqual(tuple(listed), boards.CAMERA_CHIPS)
 
+    def test_motor_bank_and_calibration_source(self):
+        path = self.dir / 'devices/phone/board.dts'
+        original = path.read_text()
+        motor = '/ { haptic { sda = <2>; scl = <3>; reset = <4>; interrupt = <5>; %s }; };\n'
+        path.write_text(original + motor % 'keep-f0; firmware = "waves.bin"; loop-waveform = <4>;')
+        self.assertEqual(self.problems(), '')
+        self.assertIn('.keep_f0 = 1, .firmware = "waves.bin", .loop_waveform = 4', boards.table_text(*boards.load()))
+        for fields, issue in [('', 'either f0-calibration'),
+                              ('keep-f0; f0-calibration = <0>;', 'either f0-calibration'),
+                              ('keep-f0; firmware = "../test";', 'one file below'),
+                              ('keep-f0; loop-waveform = <1>;', 'loop-waveform'),
+                              ('keep-f0; loop-waveform = <128>;', 'loop-waveform')]:
+            with self.subTest(fields=fields):
+                path.write_text(original + motor % fields)
+                self.assertIn(issue, self.problems())
+
     def test_part_drivers_need_the_pins_and_the_table_carries_them(self):
         self.board('"cpufreq-epss"', '"cpufreq-epss", "haptic-aw86927", "touch-goodix"')
         said = self.problems()

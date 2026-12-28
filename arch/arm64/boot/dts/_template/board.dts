@@ -198,6 +198,9 @@
 		// scl = <37>;                  // ... and its clock, the second
 		// reset = <35>;                // the chip's node: reset-gpio
 		// interrupt = <18>;            // ... and irq-gpio
+		// firmware = "aw8697_haptic.bin"; // optional RAM bank under /fw
+		// loop-waveform = <11>;         // taps precede this entry in the bank
+		// keep-f0;                      // instead of f0-calibration if boot firmware leaves the chip calibrated
 		// f0-calibration = <0x0d>;     // Android's log at boot: "f0_cali_data = 0x0D" (per motor: read it on your phone)
 	// };
 
