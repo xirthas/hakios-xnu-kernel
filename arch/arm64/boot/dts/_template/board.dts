@@ -241,6 +241,9 @@
 		//                              // memory-region of the node with qcom,firmware-name = "adsp" points at
 		// memory-size = <0x03000000>;  // how much of the DSP's reserved memory the image may take: the size of the
 		//                              // reserved-memory node the DSP's memory-region points at
+		// gpr;                          // GPR replaces APR. Bring up QRTR without probing legacy audio.
+		// batt-temp-property = <12>;    // BATT_TEMP in qti_battery_charger.c (default 13)
+		// positive-charging;            // positive current into the cell, opposite to the kernel
 		// charge-counter-divisor = <100>; // 100 when the battery manager counts charge in 1/100 uAh (a gauge that is
 		//                              // not a BQ: Linux's qti_battery_charger.c); left out: in uAh
 	// };

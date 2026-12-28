@@ -365,6 +365,9 @@ struct hakios_board {
 		const char *firmware;           /* the root's directory with the DSP's image (adsp.mdt and its parts) */
 		uint32_t memory;                /* where its reserved memory is */
 		uint32_t memory_size;           /* how much of it the image may take */
+		bool gpr;                      /* GPR audio firmware does not offer APR */
+		uint32_t batt_temp_property;   /* first property after the variable charge controls */
+		bool positive_charging;        /* gauge reports current into the cell as positive */
 		uint32_t charge_counter_divisor;        /* the battery manager's charge counter, in this many parts of a uAh */
 	} adsp;
 

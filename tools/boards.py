@@ -165,7 +165,8 @@ BOARD_SCHEMA = {
     'buttons': {'pon': (int, True), 'volume_up': (int, True), 'pon_name': (str, False), 'volume_up_name': (str, False)},
     'rtc': {'peripheral': (int, True), 'name': (str, False)},
     'adsp': {'firmware': (str, True), 'memory': (int, True), 'memory_size': (int, True),
-             'charge_counter_divisor': (int, False)},
+             'charge_counter_divisor': (int, False), 'gpr': (bool, False),
+             'batt_temp_property': (int, False), 'positive_charging': (bool, False)},
     'gpu': {'model': (str, True), 'chip_id': (int, True), 'firmware': (str, True), 'gmem_kb': (int, True),
             'primitive_fifo': (int, True), 'hang_cycles': (int, True), 'uche_cmdq_config': (int, False),
             'speed_fuse': (int, True), 'gaming_fuse': (int, True), 'highest_bank_bit': (int, True),
@@ -890,6 +891,8 @@ def load(problems=None):
                 problems.add(f'{rel} [adsp]', 'memory_size: whole pages, and not 0')
             if adsp['memory'] == 0 or adsp['memory'] & 0xfff:
                 problems.add(f'{rel} [adsp]', 'memory: the address of the DSP\'s reserved memory, on a page, and not 0')
+            if adsp.get('batt_temp_property', 13) not in (12, 13):
+                problems.add(f'{rel} [adsp]', 'batt-temp-property must be 12 or 13')
             if adsp.get('charge_counter_divisor', 1) == 0:
                 problems.add(f'{rel} [adsp]', 'charge_counter_divisor must not be 0')
             if not re.fullmatch(r'[A-Za-z0-9._-]+', adsp['firmware']):
@@ -1277,9 +1280,11 @@ def table_text(socs, boards):
             out.append(f'\t\t.torch = {{ .flash = {torch["flash"]:#05x}, .temp_alarm = {torch["alarm"]:#05x}{levels} }},')
         adsp = board.get('adsp')
         if adsp:
+            options = ''.join(f'.{key} = {int(adsp[key])}, ' for key in
+                              ('gpr', 'batt_temp_property', 'positive_charging') if key in adsp)
             out.append(f'\t\t.adsp = {{ .firmware = {c_string(adsp["firmware"])}, .memory = {adsp["memory"]:#010x}, '
                        f'.memory_size = {adsp["memory_size"]:#010x}, '
-                       f'.charge_counter_divisor = {adsp.get("charge_counter_divisor", 1)} }},')
+                       f'{options}.charge_counter_divisor = {adsp.get("charge_counter_divisor", 1)} }},')
         radio = board.get('wifi')
         if radio:
             supplies = ", ".join(c_string(name) for name in radio.get("supplies", ["", "", ""]))

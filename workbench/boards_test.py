@@ -542,6 +542,7 @@ class Check(Sandbox):
         self.soc('\tthermal {', '\trpmh {\n\t\tcmd-db = <0x80860000>;\n\t\tcmd-db-size = <0x20000>;\n\t\trsc = <0x18220000>;\n\t\ttcs-offset = <0xd00>;\n\t};\n\tthermal {')
         listed = path.read_text()
         for section, reason in (
+                ('/ {\n\tadsp {\n\t\tfirmware = "fw";\n\t\tmemory = <0x80000000>;\n\t\tmemory-size = <0x3000000>;\n\t\tbatt-temp-property = <10>;\n\t};\n};\n', '12 or 13'),
                 ('/ {\n\tadsp {\n\t\tfirmware = "fw-audio-phone";\n\t\tmemory = <0x86700000>;\n\t\tmemory-size = <0x3000000>;\n\t};\n};\n', None),
                 ('/ {\n\tadsp {\n\t\tfirmware = "fw-audio-phone";\n\t\tmemory = <0x86700000>;\n\t\tmemory-size = <0x3000000>;\n\t\tcharge-counter-divisor = <100>;\n\t};\n};\n', None),
                 ('/ {\n\tadsp {\n\t\tfirmware = "fw-audio-phone";\n\t\tmemory = <0x86700000>;\n\t\tmemory-size = <0x3000000>;\n\t\tcharge-counter-divisor = <0>;\n\t};\n};\n', 'must not be 0'),

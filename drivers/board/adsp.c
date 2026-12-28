@@ -935,7 +935,7 @@ step_firmware(void)
 	struct elf_segment segment;
 	const uint8_t *header;
 	uint64_t size = 0, files = 0;
-	uint32_t count, hashes = 0, lowest = ~0u, highest = 0;
+	uint32_t count, hashes = 0, lowest = ~0u, highest = 0, origin;
 
 	announce("find the audio DSP's image in the small image or on the root, and check it against its own header");
 	image_forget();
@@ -951,6 +951,8 @@ step_firmware(void)
 		printf("adsp: %u: adsp.mdt is not such a header (%llu bytes)\n", step, size);
 		goto fail;
 	}
+	origin = mdt_origin(header, count, ADSP_MEMORY);
+	if ((uint64_t)ADSP_MEMORY + ADSP_MEMORY_SIZE > 0xfffff000ULL) goto fail;
 	for (uint32_t i = 0; i < count; i++) {
 		char name[16];
 
@@ -958,11 +960,12 @@ step_firmware(void)
 		if (!mdt_loaded(&segment)) {
 			continue;
 		}
-		if (!mdt_within(&segment, ADSP_MEMORY, ADSP_MEMORY_SIZE)) {
+		if (!mdt_within(&segment, origin, ADSP_MEMORY_SIZE)) {
 			printf("adsp: %u: segment %u (%#x, %#x bytes) is not within the DSP's memory\n", step, i, segment.paddr,
 			    segment.memory_size);
 			goto fail;
 		}
+		segment.paddr = ADSP_MEMORY + (segment.paddr - origin);
 		for (uint32_t j = 0; j < image.segments; j++) {
 			if (!mdt_apart(segment.paddr - ADSP_MEMORY, segment.memory_size, image.segment[j].at, image.segment[j].memory_size)) {
 				printf("adsp: %u: segment %u (%#x, %#x bytes) is loaded over one before it\n", step, i, segment.paddr,
@@ -996,7 +999,7 @@ step_firmware(void)
 		highest = segment.paddr + segment.memory_size > highest ? segment.paddr + segment.memory_size : highest;
 		image.segments++;
 	}
-	if (image.segments == 0 || lowest != ADSP_MEMORY || !mdt_header_whole(header, count, size, &hashes)) {
+	if (image.segments == 0 || lowest != ADSP_MEMORY || !mdt_split_header(header, count, size, &hashes)) {
 		printf("adsp: %u: not what TrustZone takes: %u segments to load, the lowest at %#x; the header file has %llu bytes, "
 		    "the header %u and the hashes %u\n", step, image.segments, lowest, size, 52 + 32 * count, hashes);
 		goto fail;
@@ -1264,30 +1267,30 @@ step_image(void)
 	announce("put the image's segments into the audio DSP's memory (memory of nobody's until TrustZone starts the DSP), "
 	    "with zeroes where a segment is longer than its file, and read them back");
 	dsp_memory = (volatile uint64_t *)ml_io_map_unmappable(ADSP_MEMORY, ADSP_MEMORY_SIZE, VM_WIMG_WCOMB);
+	if (!dsp_memory) return false;
 	snprintf(last_write, sizeof(last_write), "step %u wrote the image at %#x", step, ADSP_MEMORY);
 	for (unsigned s = 0; s < image.segments; s++) {
-		volatile uint64_t *to = dsp_memory + image.segment[s].at / 8;
-
-		if ((image.segment[s].at | image.segment[s].memory_size) & 7) {
-			printf("adsp: %u: a segment that does not begin and end at a multiple of eight bytes: not written\n", step);
-			ml_io_unmap((vm_offset_t)dsp_memory, ADSP_MEMORY_SIZE);
-			return false;
+		/* ELF segments may end between words. Do not write padding
+		 * beyond p_memsz, even when the next segment starts on a page. */
+		volatile uint8_t *to = (volatile uint8_t *)dsp_memory + image.segment[s].at;
+		uint32_t n = image.segment[s].memory_size, i = 0;
+		if (!(image.segment[s].at & 7)) {
+			for (; n - i >= 8; i += 8) *(volatile uint64_t *)(to + i) = segment_word(s, i);
 		}
-		for (uint32_t i = 0; i < image.segment[s].memory_size; i += 8) {
-			to[i / 8] = segment_word(s, i);
-		}
+		for (; i < n; i++) to[i] = (uint8_t)segment_word(s, i);
 		written += image.segment[s].file_size;
 		cleared += image.segment[s].memory_size - image.segment[s].file_size;
 	}
 	hakios_barrier();
 	for (unsigned s = 0; s < image.segments; s++) {
-		volatile uint64_t *from = dsp_memory + image.segment[s].at / 8;
-
-		for (uint32_t i = 0; i < image.segment[s].memory_size; i += 8) {
-			wrong += from[i / 8] != segment_word(s, i);
+		volatile uint8_t *from = (volatile uint8_t *)dsp_memory + image.segment[s].at;
+		uint32_t n = image.segment[s].memory_size, i = 0;
+		if (!(image.segment[s].at & 7)) {
+			for (; n - i >= 8; i += 8) wrong += *(volatile uint64_t *)(from + i) != segment_word(s, i);
 		}
+		for (; i < n; i++) wrong += from[i] != (uint8_t)segment_word(s, i);
 	}
-	printf("adsp: %u: %u segments, %llu bytes written and %llu cleared; read back, %llu words of eight bytes differ\n", step,
+	printf("adsp: %u: %u segments, %llu bytes written and %llu cleared; read back, %llu readback mismatches\n", step,
 	    image.segments, written, cleared, wrong);
 	hakios_barrier();
 	ml_io_unmap((vm_offset_t)dsp_memory, ADSP_MEMORY_SIZE);
@@ -2703,11 +2706,14 @@ apr_ask(uint8_t service, uint32_t opcode, const void *payload, uint32_t length, 
 #define BATT_CAPACITY           4
 #define BATT_VOLT_NOW           7
 #define BATT_CURR_NOW           9
-#define BATT_TEMP               13              /* hundredths of a degree: 3900 when Android says 39.0 */
-#define BATT_CHG_COUNTER        15              /* the charge in the battery now, uAh */
-#define BATT_CYCLE_COUNT        16
-#define BATT_CHG_FULL_DESIGN    17              /* 5000000 uAh */
-#define BATT_CHG_FULL           18              /* the full charge as the fuel gauge has learnt it, uAh */
+/* Android's battery protocol puts one or two sets of charge controls
+ * before this consecutive group of properties. Older boards use 13. */
+static uint32_t batt_temp_property = 13;
+#define BATT_TEMP               batt_temp_property
+#define BATT_CHG_COUNTER        (BATT_TEMP + 2)
+#define BATT_CYCLE_COUNT        (BATT_TEMP + 3)
+#define BATT_CHG_FULL_DESIGN    (BATT_TEMP + 4)
+#define BATT_CHG_FULL           (BATT_TEMP + 5)
 #define USB_VOLT_NOW            1               /* uV */
 #define USB_CURR_NOW            3               /* uA, what the port gives */
 #define USB_TYPE                6               /* Linux's POWER_SUPPLY_USB_TYPE_*: 1 here, a computer's port */
@@ -2856,7 +2862,8 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 			}
 			b.percent_hundredths = (int32_t)capacity;
 			b.voltage_uv = (int32_t)volt;
-			b.current_ua = (int32_t)curr;
+			/* XNU uses negative current for charging. */
+			b.current_ua = (int32_t)(hakios_board()->adsp.positive_charging ? 0u - curr : curr);
 			b.temperature_hundredths = (int32_t)temp;
 			b.present = present != 0;
 			b.external = usb != 0;
@@ -3259,7 +3266,7 @@ hakios_adsp_stop(void)
 		down = dsp_shutdown("the run is about to end");
 		/* (said again at the end: a long run's log keeps its beginning and its end, and the middle may be gone) */
 		tell("adsp: the audio DSP is off: it had been up%s (node %u, %u services; audio services %s), it %s, and TrustZone %s\n",
-		    node ? " and linked" : ", NOT LINKED", node, services, audio_up ? "up" : "NOT UP", stopped_by_its_word ?
+		    node ? " and linked" : ", NOT LINKED", node, services, audio_up ? "up" : hakios_board()->adsp.gpr ? "not probed (GPR)" : "NOT UP", stopped_by_its_word ?
 		    "stopped when asked" : "DID NOT SAY IT HAD STOPPED", down ? "has shut it down" : "DID NOT SHUT IT DOWN");
 	}
 	lck_mtx_unlock(&dsp_lock);
@@ -3311,11 +3318,11 @@ whole_thread(__unused void *parameter, __unused wait_result_t result)
 	for (unsigned i = 0; i < sizeof(qrtr_servers) / sizeof(qrtr_servers[0]); i++) {
 		services += qrtr_servers[i].there;
 	}
-	if (step == STEPS && dsp_started) {
-		tell("adsp: THE AUDIO DSP IS UP AND LINKED, its audio services up (APR), %llu ms after the kernel began on it (the "
-		    "root's waited for included): node %u, %u services; it stays on\n", (now_us() - began) / 1000, qrtr_peer, services);
-		hakios_sound_dsp_up();         /* (boot-arg sound=N: the speakers' path, board/sound.c) */
-		hakios_mic_dsp_up();           /* (boot-arg mic=N: the microphones' path, board/mic.c) */
+	if (step == last_step && dsp_started) {
+		tell("adsp: THE AUDIO DSP IS UP AND LINKED, %s, %llu ms after the kernel began on it (the "
+		    "root's waited for included): node %u, %u services; it stays on\n", audio_up ? "APR up" : "GPR firmware, APR skipped", (now_us() - began) / 1000, qrtr_peer, services);
+		if (audio_up) hakios_sound_dsp_up();         /* (boot-arg sound=N: the speakers' path, board/sound.c) */
+		if (audio_up) hakios_mic_dsp_up();           /* (boot-arg mic=N: the microphones' path, board/mic.c) */
 		battmgr_start();                /* (how the battery is, from the DSP; battmgr=0: not asked) */
 		hakios_fastrpc_dsp_up();        /* (boot-arg sensors=1: its sensors' domain served its files: board/fastrpc.c) */
 		hakios_ssc_dsp_up(&qrtr_ops);   /* (boot-arg sensors=1: the motion sensors, from its sensor hub: board/ssc.c) */
@@ -3357,12 +3364,14 @@ hakios_adsp_init(void)
 	adsp_firmware = board->adsp.firmware;
 	adsp_memory = board->adsp.memory;
 	adsp_memory_size = board->adsp.memory_size;
+	if (board->adsp.batt_temp_property) batt_temp_property = board->adsp.batt_temp_property;
 	if (board->adsp.charge_counter_divisor != 0) {
 		charge_counter_divisor = board->adsp.charge_counter_divisor;
 	}
+	/* GPR firmware still serves QRTR and PMIC. Only step 11 needs APR. */
+	uint32_t limit = board->adsp.gpr ? STEPS - 1 : STEPS;
 	if (last_step == 0) {
-		/* all of it, on a thread of its own, and left up */
-		last_step = STEPS;
+		last_step = limit;
 		keep = true;
 		quiet = true;
 		pause_ms = 0;
@@ -3376,8 +3385,8 @@ hakios_adsp_init(void)
 		tell("adsp: the audio DSP is being brought up beside the system's start (adsp=1)\n");
 		return;
 	}
-	if (last_step > STEPS) {
-		last_step = STEPS;
+	if (last_step > limit) {
+		last_step = limit;
 	}
 	keep = option("adsp_keep");
 	new_from = last_step;
