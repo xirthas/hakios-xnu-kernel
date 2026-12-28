@@ -72,9 +72,15 @@ of a stop) are ignored. The light brightens within about a second and darkens wi
 moves the slider while brightness is automatic, the curve keeps that offset, as on an iPhone. Turning automatic
 brightness off resets it.
 
-Light readings: until a sensor driver reports through `hakios_als_report(millilux, "name")`, the light comes from
-`hw.backlight.lux` (default 300 lux). On the phones so far the ambient light sensor sits behind the sensor DSP
-(SSC, QMI), so it needs a QMI sensor client. That driver feeds this path when it lands, and nothing else changes.
+Before the first sensor report, `hw.backlight.als` reads `virtual` and `hw.backlight.lux` defaults to
+300 000 millilux. The SSC client in `drivers/board/ssc.c` passes ambient light readings to
+`hakios_als_report()` with the sensor name from the hub, falling back to `ambient_light` if unnamed.
+These sysctls retain the last reading when the stream stops. Check the light bit and sample count
+in `kern.hakios.motion` for current activity.
+
+A separate sensor hub can advertise its light sensor during registry setup. If early subscriptions
+are unreliable, set `als-start-delay-ms` in the board's `slpi { }` to defer the first subscription
+after discovery. The default is zero. The delay does not pause other streams or repeat on resubscription.
 
 ## Device data
 

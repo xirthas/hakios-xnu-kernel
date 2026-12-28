@@ -378,6 +378,7 @@ struct hakios_board {
 		/* First sensor-domain FastRPC session (exact SID and DMA pool base). */
 		uint32_t fastrpc_stream, fastrpc_iova;
 		uint32_t stream_mask;           /* HAKIOS_MOTION_* bits, zero leaves all available */
+		uint32_t als_start_delay_ms;    /* guard time after the first ambient_light lookup */
 	} slpi;
 
 	/* the microphones' codec (board: mic { }) */

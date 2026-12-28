@@ -899,7 +899,7 @@ say_state(const char *when)
 
 /* What streams follows what is wanted: a sensor started (at 50 Hz, or on change) or stopped, each as it changes. */
 static void
-follow_wanted(uint32_t *now_active)
+follow_wanted(uint32_t *now_active, uint64_t light_ready_ns)
 {
 	uint32_t *active_bits = now_active;
 
@@ -907,8 +907,14 @@ follow_wanted(uint32_t *now_active)
 	 * works. Apply the board limit to both defaults and user requests. */
 	uint32_t want = wanted & stream_mask;
 
+	/* Some hubs advertise ambient_light before early subscriptions are
+	 * safe. Keep following the other sensors and recheck the current
+	 * request each round, including cancellation during the delay. */
+	if (light_ready_ns && now_ns() < light_ready_ns)
+		want &= ~(1u << HAKIOS_MOTION_LIGHT);
+
 	for (unsigned s = 0; s < HAKIOS_MOTION_SENSORS; s++) {
-		bool on = (*active_bits >> s) & 1, should = ((want >> s) & 1) && ssc.sensor[s].found;
+		bool on = (*active_bits >> s) & 1, should = ((want >> s) & 1) && ((ssc.motion.found >> s) & 1);
 
 		if (on == should || ssc.peer == 0) {
 			continue;
@@ -939,7 +945,8 @@ static void
 ssc_thread(__unused void *parameter, __unused wait_result_t result)
 {
 	unsigned waited, found = 0, round = 0;
-	uint64_t last_said = 0, last_lookup = 0;
+	uint64_t last_said = 0, last_lookup = 0, light_ready_ns = 0;
+	uint32_t delay = hakios_board_has(HAKIOS_HAS_SLPI) ? hakios_board()->slpi.als_start_delay_ms : 0;
 
 	for (waited = 0; waited < 1000 && ssc.peer == 0 && ssc.wanted; waited++) {
 		sleep_ms(10);
@@ -970,10 +977,14 @@ ssc_thread(__unused void *parameter, __unused wait_result_t result)
 				lck_mtx_lock(&ssc_lock);
 				ssc.motion.found |= 1u << s;
 				lck_mtx_unlock(&ssc_lock);
+				if (s == HAKIOS_MOTION_LIGHT && delay) {
+					light_ready_ns = now_ns() + (uint64_t)delay * NSEC_PER_MSEC;
+					tell("ssc: waiting %u ms after light sensor discovery before subscribing\n", delay);
+				}
 				tell("ssc: the %s is there (after %u s)\n", kinds[s].name, round * 5);
 			}
 		}
-		follow_wanted(&active);
+		follow_wanted(&active, light_ready_ns);
 		if (last_said == 0 || now_ns() - last_said > 60000000000ull) {
 			say_state(last_said == 0 ? "the first word" : "now");
 			last_said = now_ns();

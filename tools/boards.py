@@ -165,7 +165,8 @@ BOARD_SCHEMA = {
     'buttons': {'pon': (int, True), 'volume_up': (int, True), 'pon_name': (str, False), 'volume_up_name': (str, False)},
     'rtc': {'peripheral': (int, True), 'name': (str, False)},
     'slpi': {'memory': (int, True), 'memory_size': (int, True),
-             'fastrpc_stream': (int, False), 'fastrpc_iova': (int, False), 'stream_mask': (int, False)},
+             'fastrpc_stream': (int, False), 'fastrpc_iova': (int, False), 'stream_mask': (int, False),
+             'als_start_delay_ms': (int, False)},
     'adsp': {'firmware': (str, True), 'memory': (int, True), 'memory_size': (int, True),
              'charge_counter_divisor': (int, False), 'gpr': (bool, False),
              'batt_temp_property': (int, False), 'positive_charging': (bool, False)},
@@ -891,6 +892,8 @@ def load(problems=None):
         adsp = data.get('adsp')
         slpi = data.get('slpi')
         if slpi:
+            if not 0 <= slpi.get('als_start_delay_ms', 0) <= 60000:
+                problems.add(f'{rel} [slpi]', 'als-start-delay-ms must be between 0 and 60000')
             if 'stream_mask' in slpi and not 0 < slpi['stream_mask'] <= 0x7f:
                 problems.add(f'{rel} [slpi]', 'stream-mask must select supported SSC sensors (bits 0..6)')
             if 'fastrpc_stream' in slpi or 'fastrpc_iova' in slpi:
@@ -1305,6 +1308,8 @@ def table_text(socs, boards):
                    if 'fastrpc_stream' in slpi else '')
             if 'stream_mask' in slpi:
                 rpc += f', .stream_mask = {slpi["stream_mask"]:#x}'
+            if 'als_start_delay_ms' in slpi:
+                rpc += f', .als_start_delay_ms = {slpi["als_start_delay_ms"]}'
             out.append(f'\t\t.slpi = {{ .memory = {slpi["memory"]:#010x}, .memory_size = {slpi["memory_size"]:#010x}{rpc} }},')
         adsp = board.get('adsp')
         if adsp:
