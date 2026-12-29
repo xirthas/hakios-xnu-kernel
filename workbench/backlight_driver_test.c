@@ -1075,6 +1075,53 @@ automatic_from_boot_arg(void)
 	CHECK(get("auto") == 1 && logged(", automatic"), "auto %u: %s", get("auto"), log_text);
 }
 
+/* The profile follows the mode, while a slider adjustment lasts for
+ * only the current automatic session. */
+static void
+automatic_profile(void)
+{
+	phone("phone-cmd", false);
+	boot_args = "backlight=2 bl_level=480 bl_auto=1 bl_auto_offset=150";
+	hakios_backlight_init();
+	WAIT_FOR(get("shown") == 680, 4000);
+	CHECK(get("shown") == 680 && get("offset") == 150, "shifted office: %u", get("shown"));
+	set("lux", 30000000);
+	WAIT_FOR(get("shown") == 1000, 4000);
+	CHECK(get("shown") == 1000, "upper limit: %u", get("shown"));
+	set("level", 720);
+	CHECK((int32_t)get("offset") == -280, "slider overrides profile: %d", (int)get("offset"));
+	set("auto", 0);
+	WAIT_FOR(get("shown") == 720, 2000);
+	CHECK(get("offset") == 0 && get("shown") == 720, "manual: %u", get("shown"));
+	set("lux", 0);
+	set("auto", 1);
+	WAIT_FOR(get("shown") == 210, 10000);
+	CHECK(get("offset") == 150 && get("shown") == 210, "shifted dark: %u", get("shown"));
+	CHECK(m.errors == 0, "%s", m.error);
+}
+
+static void
+automatic_profile_manual_start(void)
+{
+	phone("phone-cmd", false);
+	boot_args = "backlight=2 bl_level=480 bl_auto_offset=-100";
+	hakios_backlight_init();
+	WAIT_FOR(get("shown") == 480, 2000);
+	CHECK(get("shown") == 480 && !get("offset"), "manual unchanged: %u", get("shown"));
+	set("auto", 1);
+	WAIT_FOR(get("shown") == 430, 6000);
+	CHECK(get("shown") == 430 && (int32_t)get("offset") == -100, "dimmer office: %u", get("shown"));
+}
+
+static void
+automatic_profile_invalid(void)
+{
+	phone("phone-cmd", false);
+	boot_args = "backlight=2 bl_auto=1 bl_auto_offset=1001";
+	hakios_backlight_init();
+	CHECK(!get("offset"), "out-of-range offset: %d", (int)get("offset"));
+}
+
 /* the soft backend on a board whose DCS profile has a level to restore: nothing is sent at the run's end */
 static void
 soft_quiesce(void)
@@ -1106,6 +1153,8 @@ main(int argc, char **argv)
 		{ "backend_from_boot_arg", backend_from_boot_arg }, { "incomplete_profile", incomplete_profile }, { "no_controller", no_controller },
 		{ "no_range", no_range }, { "lowest_is_dark", lowest_is_dark }, { "one_byte_too_few", one_byte_too_few },
 		{ "least_significant_first", least_significant_first }, { "held_by_the_thermal_cap", held_by_the_thermal_cap },
+		{ "automatic_profile", automatic_profile }, { "automatic_profile_invalid", automatic_profile_invalid },
+		{ "automatic_profile_manual_start", automatic_profile_manual_start },
 		{ "automatic_from_boot_arg", automatic_from_boot_arg }, { "soft_quiesce", soft_quiesce },
 	};
 

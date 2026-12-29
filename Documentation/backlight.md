@@ -43,6 +43,7 @@ values, and the slider follows the light when brightness is automatic.
 | `bl_level=N` | 600 | Brightness at boot, 0 to 1000 |
 | `panel_hz=N` | 0 | Request a fixed command-mode panel timing at boot. Requires scan feedback and `backlight=2`. Zero keeps the firmware timing. |
 | `bl_auto=1` | 0 | Automatic brightness from boot |
+| `bl_auto_offset=N` | 0 | Initial automatic slider shift, −1000 to 1000. Values outside this range are ignored |
 | `bl_backend=dcs/soft/none` | per board | Overrides the board profile |
 | `bl_dsi=0x...` | per board | Physical address of the DSI controller |
 | `bl_min=`, `bl_max=` | per board | Panel values for the lowest and highest brightness |
@@ -70,7 +71,9 @@ The curve maps log2(1 + lux) to a level: 0 lux → 60, 10 → 220, 100 → 410, 
 1000 → 670, 10 000 → 930, 30 000 lux and above → 1000. Changes of less than about a fifth (a quarter
 of a stop) are ignored. The light brightens within about a second and darkens within about four. If the user
 moves the slider while brightness is automatic, the curve keeps that offset, as on an iPhone. Turning automatic
-brightness off resets it.
+brightness off clears the shift. Each time automatic mode starts, including at boot, it uses
+`bl_auto_offset`. For example, 150 adds 15 percentage points to the slider, up to 100%. The manual
+level, thermal cap and panel range still apply as usual.
 
 Before the first sensor report, `hw.backlight.als` reads `virtual` and `hw.backlight.lux` defaults to
 300 000 millilux. The SSC client in `drivers/board/ssc.c` passes ambient light readings to

@@ -51,6 +51,7 @@
  *   bl_bytes=1|2       how many bytes the panel's 0x51 takes; bl_le=1: least significant first
  *   bl_level=N         the level at boot (default 600)
  *   bl_auto=1          automatic brightness from the start
+ *   bl_auto_offset=N   initial slider shift whenever automatic brightness is enabled (-1000 to 1000)
  *   bl_floor=N         backend soft: what is kept of a pixel at level 0, of 256 (default 24)
  *
  * Adding a device: backlight { } in its arch/arm64/boot/dts/NAME/board.dts -- the panel's
@@ -210,6 +211,7 @@ static volatile uint32_t user_level = 600;      /* the slider */
 static volatile uint32_t automatic;             /* automatic brightness */
 static volatile uint32_t power = 1;             /* the display: 0 off, 1 on, 2 dimmed (hw.backlight.power) */
 static volatile uint32_t thermal_cap = BL_LEVEL_MAX;    /* the most the panel may show while the phone is hot */
+static int32_t default_auto_offset;          /* from the profile, zero unless requested */
 static volatile int32_t auto_offset;            /* the user's move of the curve */
 static volatile uint32_t ambient_mlx = 300000;  /* the light around, thousandths of a lux (an office until told) */
 static const char *ambient_source = "virtual";
@@ -1000,7 +1002,9 @@ sysctl_level SYSCTL_HANDLER_ARGS
 	} else if (arg1 == &automatic) {
 		value = value != 0;
 		if (value != automatic) {
-			auto_offset = 0;
+			/* Discard slider adjustments on exit. Re-enter with the
+			 * same preference as a boot directly into automatic mode. */
+			auto_offset = value ? default_auto_offset : 0;
 		}
 		automatic = value;
 	} else if (arg1 == &power) {
@@ -1058,6 +1062,14 @@ hakios_backlight_init(void)
 	}
 	if (PE_parse_boot_argn("bl_auto", &value, sizeof(value))) {
 		automatic = value != 0;
+	}
+	/* Shift the curve in slider units without changing the sensor's
+	 * calibration, the manual level or the panel's electrical limits. */
+	int32_t shift;
+	if (PE_parse_boot_argn("bl_auto_offset", &shift, sizeof(shift)) &&
+	    shift >= -BL_LEVEL_MAX && shift <= BL_LEVEL_MAX) {
+		default_auto_offset = shift;
+		auto_offset = automatic ? shift : 0;
 	}
 	if (PE_parse_boot_argn("bl_floor", &value, sizeof(value))) {
 		soft_floor = value > 256 ? 256 : value;
