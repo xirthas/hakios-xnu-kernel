@@ -65,7 +65,9 @@ PARTS = [
     # Normal polling ends in "(N reads, 0 failed)". A nonzero count or a failed operation still matters.
     ('Battery', 'battery', [r'\bSOC=\d+%.*\b0 failed\b', r'\bSOC=\d+%'], [r'(?<!\b0 )\bfailed\b']),
 ]
-PANIC = re.compile(r'panic\(cpu \d+ caller|^panic:|Kernel panic|Debugger called: <panic>')
+# Early VM failures can return to the loader with only the saved panic
+# banner, before the usual panic(cpu ...) line makes it to the console.
+PANIC = re.compile(r'panic\(cpu \d+ caller|^panic:|^== PANIC:|Kernel panic|Debugger called: <panic>')
 
 
 def states(text):

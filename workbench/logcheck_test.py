@@ -45,6 +45,13 @@ def run(text, *more):
 
 
 class LogCheck(unittest.TestCase):
+    def test_returned_with_only_the_early_panic_banner(self):
+        code, said = run(GOOD + '\n== PANIC: kmem_range_init: failed to place claim ==\n')
+        self.assertEqual(code, 1, said)
+        self.assertIn('PANIC at line', said)
+        self.assertIn('kmem_range_init', said)
+        self.assertNotIn('no panic', said)
+
     def test_a_run_that_went_well(self):
         code, said = run(GOOD)
         self.assertEqual(code, 0, said)
