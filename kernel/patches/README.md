@@ -29,7 +29,7 @@ a comment beside it in the code. This page is the map.
   `l2-access-penalty`); pairing them with faster ones for the scheduler is prepared but does nothing on
   this release, whose scheduler lost the fields it used (`ml_pair_slow_processors`).
 - Interrupts through a GICv3 (`pe_fiq.c`), a performance-counter unit with no counters (`kpc.c`).
-- Memory: bootstrap tables for up to 8 GB, DMA memory outside the kernel's window mapped non-cacheable,
+- Memory: bootstrap tables for up to 12 GiB, DMA memory outside the kernel's window mapped non-cacheable,
   no `DC ZVA` on mappings the Qualcomm hypervisor treats as device memory.
 - The console: `/dev/console` is every daemon's standard error and is copied to the loader's log; the
   text console does not scroll by reading the framebuffer back.

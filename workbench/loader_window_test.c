@@ -228,11 +228,28 @@ ends_are_cut(void)
 	sound();
 }
 
+/* Even with large bootstrap tables, a reserved hole splits the usable RAM. */
+static void
+split_high_memory(void)
+{
+	range(EfiConventionalMemory, 0x400000000ULL, 0x480000000ULL);
+	range(0, 0x480000000ULL, 0x4c0000000ULL);
+	range(EfiConventionalMemory, 0x4c0000000ULL, 0x700000000ULL);
+#if defined(LOADER_LARGE_MEMORY) && LOADER_LARGE_MEMORY
+	const uint64_t expected = 9ULL << 30;
+#else
+	const uint64_t expected = 0x1f0000000ULL;
+#endif
+	CHECK(choose() == 1 && win_base == 0x4c0000000ULL && win_size == expected,
+	    "only the largest free bank, subject to the kernel limit");
+	sound();
+}
+
 /* more RAM than the kernel's first page tables cover: the window is that much, from the range's start */
 static void
 more_than_the_kernel_takes(void)
 {
-	range(EfiConventionalMemory, 0x100000000ULL, 0x400000000ULL);  /* 12 GB */
+	range(EfiConventionalMemory, 0x100000000ULL, 0x500000000ULL);  /* 16 GiB */
 	CHECK(choose() == 1 && win_base == 0x100000000ULL && win_size == MAX_MEM_SIZE, "%#llx + %#llx", (unsigned long long)win_base,
 	    (unsigned long long)win_size);
 	sound();
@@ -365,6 +382,7 @@ main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "result_line", result_line }, { "format_lines", format_lines },
+		{ "split_high_memory", split_high_memory },
 		{ "phone_8gb", phone_8gb }, { "payload_near_the_end", payload_near_the_end }, { "ends_are_cut", ends_are_cut },
 		{ "more_than_the_kernel_takes", more_than_the_kernel_takes }, { "largest_free_range", largest_free_range },
 		{ "longer_descriptors", longer_descriptors }, { "nothing_free", nothing_free }, { "firmware_says_no", firmware_says_no },
