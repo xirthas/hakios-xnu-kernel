@@ -84,7 +84,12 @@ CAMCC_SOURCES = ('pll0_even_source', 'pll0_odd_source', 'pll2_source')
 CPUFREQ_BLOCKS = ('epss', 'osm')
 CPUFREQ_EXTENT = {'epss': 0x324, 'osm': 0x924}
 
+# Cold-start profile for Gen7.4.0 with Lucid OLE GPUCC. A separate node
+# keeps the A660 probe and its different clock/firmware layout out of this path.
+GEN7_FIELDS = ('gpu', 'gmu', 'gpucc', 'cx_misc', 'rscc', 'smmu', 'pdc', 'chip_id',
+               'actlr', 'zap_base', 'zap_size', 'min_khz', 'gfx_level', 'cx_level', 'bus_kbps')
 SOC_SCHEMA = {
+    'gen7': {key: (int, True) for key in GEN7_FIELDS},
     '': {'name': (str, True), 'description': (str, True)},
     'platform': {'io_base': (U64, False), 'io_size': (U64, False), 'gic_dist': (U64, True), 'gic_redist': (U64, True),
                  'gic_redist_size': (U64, False), 'gic_redist_stride': (U64, False), 'uart': (U64, False),
@@ -626,6 +631,14 @@ def load_soc(path, problems):
         problems.add(shown(path), str(error))
         return None
     check_file(path, data, SOC_SCHEMA, problems)
+    profile = data.get('gen7')
+    if isinstance(profile, dict) and all(isinstance(profile.get(k), int) for k in GEN7_FIELDS):
+        if (not data.get('rpmh') or not data.get('clocks') or
+                any(not profile[k] for k in GEN7_FIELDS) or
+                any(profile[k] & 4095 for k in (*GEN7_FIELDS[:7], 'zap_base', 'zap_size')) or
+                profile['zap_size'] < 4096 or profile['zap_base'] + profile['zap_size'] > 1 << 32 or
+                profile['chip_id'] != 0x07030002):
+            problems.add(f'{shown(path)} [gen7]', 'expected A730v3, clocks, rpmh, page-aligned blocks and ZAP reservation')
     clocks = data.get('clocks', {})
     if isinstance(clocks, dict):
         for key, offset in clocks.items():
@@ -1169,6 +1182,10 @@ def table_text(socs, boards):
                        f'.ee = {spmi.get("ee", 0)}'
                        + (f', .channel_map = {spmi["channel_map"]:#010x}' if spmi.get('channel_map') else '')
                        + (f', .bus = {spmi["bus"]}' if spmi.get('bus') else '') + ' },')
+        if 'gen7' in soc:
+            out.append('\t\t.gen7 = {')
+            out.extend(f'\t\t\t.{key} = {soc["gen7"][key]:#x},' for key in GEN7_FIELDS)
+            out.append('\t\t},')
         adreno = soc.get('adreno')
         if adreno:
             out += ['\t\t.adreno = {',

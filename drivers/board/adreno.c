@@ -3261,6 +3261,8 @@ gpu_block_stop(void)
 	}
 }
 
+static void g7_stop(void);
+
 /*
  * The same when there is no time for asking: the kernel is on its way back to the loader (the
  * end of a run, a panic). Only the two writes that keep the GMU out of memory that is no longer
@@ -3269,6 +3271,8 @@ gpu_block_stop(void)
 void
 hakios_adreno_quiesce(void)
 {
+	/* A diagnostic boot may be interrupted while its DMA mappings are live. */
+	g7_stop();
 	if (cx_off) {
 		return;
 	}
@@ -4600,6 +4604,10 @@ blocks_of_board(void)
 	return true;
 }
 
+/* Share the DMA allocator and firmware reader. The Gen7 experiment never
+ * sets gpu_kept, so neither the A6xx shutdown sequence nor Metal can use it. */
+#include "adreno_gen7.h"
+
 void
 hakios_adreno_init(void)
 {
@@ -4612,6 +4620,12 @@ hakios_adreno_init(void)
 	uint32_t only = 0, done = 0, failed = 0, keep = 0;
 	bool by_itself = false;
 
+	const struct hakios_board *board = hakios_board();
+	uint32_t test = 0;
+	if (board && board->gen7.chip_id && PE_parse_boot_argn("adreno7", &test, sizeof(test)) && test) {
+		gen7_probe(&board->gen7, test);
+		return;
+	}
 	if (!hakios_board_has(HAKIOS_HAS_GPU_A660)) {
 		return;                 /* no Adreno on this board: nothing to say */
 	}

@@ -106,7 +106,15 @@ struct hakios_panel_mode {
 	const struct hakios_panel_cmd *commands;
 };
 
+/* Diagnostic only. Do not advertise a Metal device before rendering works. */
+struct hakios_gen7 {
+	uint32_t gpu, gmu, gpucc, cx_misc, rscc, smmu, pdc, chip_id;
+	uint32_t actlr, zap_base, zap_size;
+	uint32_t min_khz, gfx_level, cx_level, bus_kbps;
+};
+
 struct hakios_board {
+	struct hakios_gen7 gen7;
 	const char *name;                       /* /chosen/darwin-board */
 	const char *description;
 	const char *soc;
