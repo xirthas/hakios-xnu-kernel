@@ -12,7 +12,7 @@
 SCRIPT=$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "${BASH_SOURCE[0]}")
 HERE=$(cd "$(dirname "$SCRIPT")" && pwd)
 args=(-platform_version 2 "${XNU_SDK_VERSION:-16.5}" "${XNU_SDK_VERSION:-16.5}")
-out='' base='' headerpad=()
+out='' base='' static=0 headerpad=()
 while [ $# -gt 0 ]; do
 	case $1 in
 	-alias_list)
@@ -25,11 +25,22 @@ while [ $# -gt 0 ]; do
 	-headerpad) headerpad=(-headerpad "$2"); shift 2 ;;
 	-segment_order) shift 2 ;;
 	-segaddr) shift 3 ;;                            # (the kernel's: its empty prelink segments)
-	-static) shift ;;
+	-static) static=1; shift ;;
 	*) args+=("$1"); shift ;;
 	esac
 done
 LLD=${XNU_CLANG_DIR:?XNU_CLANG_DIR: the directory of clang and ld64.lld}/ld64.lld
+# lld ignores -static. A freestanding user program (notably stage0, the
+# first process) must enter _start directly, before dyld or libc can run.
+# Give it the same LC_UNIXTHREAD as the QEMU init, at its linked address.
+if [ -z "$base" ] && [ "$static" = 1 ]; then
+	out=${out:-a.out}
+	tmp=$(mktemp "$out.XXXXXX") || exit 1
+	trap 'rm -f "$tmp"' EXIT
+	"$LLD" "${args[@]}" "${headerpad[@]}" -no_fixup_chains -no_adhoc_codesign -o "$tmp" || exit
+	python3 "$HERE/place-kernel.py" --program "$tmp" "$out" && chmod +x "$out"
+	exit $?
+fi
 [ -n "$base" ] || exec "$LLD" "${args[@]}" "${headerpad[@]}" ${out:+-o "$out"}
 # the kernel: __TEXT_EXEC linked as __DATA (right after __DATA_CONST), __DATA as __DATX (after it), with room
 # for the load commands place-kernel.py writes (the link asks for 152 bytes)

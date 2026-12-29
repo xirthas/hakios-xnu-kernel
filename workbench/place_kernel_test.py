@@ -6,7 +6,10 @@ contents; the segments have their names and protections back; the entry is an LC
 what only dyld reads is gone; and what cannot be made into a kernel is refused with the reason. With
 --program, a static user program: the same without moving it."""
 import importlib.util
+import os
 import struct
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -126,6 +129,21 @@ class PlaceKernel(unittest.TestCase):
         self.assertEqual(entry, PAGE + 0x10)
         self.assertEqual(struct.unpack_from('<I', after, 24)[0], 0x1)          # MH_NOUNDEFS: no dyld, not slid
         self.assertNotIn(0xe, [cmd for cmd, _ in load_commands(after)])
+
+    def test_static_link_uses_program_entry_while_dynamic_link_keeps_dyld(self):
+        # A stand-in for lld returns the same dynamic executable either way.
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work)
+            (path / 'linked').write_bytes(image())
+            linker = path / 'ld64.lld'
+            linker.write_text('#!/bin/sh\nwhile [ "$1" != -o ]; do shift || exit 1; done\ncp linked "$2"\n')
+            linker.chmod(0o755)
+            for args, name in [(['-static'], 'stage0'), ([], 'dynamic')]:
+                subprocess.run([ROOT / 'kernel/host/llvm/ld', '-arch', 'arm64', *args, '-o', name, 'start.o'],
+                               cwd=work, env=dict(os.environ, XNU_CLANG_DIR=work), check=True, stdout=subprocess.PIPE)
+            self.assertEqual((path / 'dynamic').read_bytes(), image())
+            self.assertTrue(os.access(path / 'stage0', os.X_OK))
+            self.assertEqual((path / 'stage0').read_bytes(), place_kernel.place(image(), 0, program=True)[0])
 
     def test_the_rebase_opcodes(self):
         segments = [{'fileoff': 0x1000}, {'fileoff': 0x8000}]
