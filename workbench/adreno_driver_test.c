@@ -132,6 +132,7 @@ uint64_t kvtophys(vm_offset_t va) { return va; }
 void loader_return(void) {}
 void MiniIOMobileFramebufferShow(const uint8_t *pixels __unused, uint32_t width __unused, uint32_t height __unused,
     uint32_t row_bytes __unused) {}
+void MiniIOMobileFramebufferPanel(uint32_t *width, uint32_t *height) { *width = *height = 0; }
 void HakiosGPUStart(void) {}
 void HakiosGPUStop(void) {}
 /* what the GPU's user clients hold, from BoardGPU.cpp (for the log at a fault): none here */
@@ -536,6 +537,30 @@ display_probe_bounded(void)
 }
 
 static void
+gen7_fill(void)
+{
+	CHECK(!g7_layout(0, 100) && !g7_layout(32, 0) && !g7_layout(~0u, 32), "invalid image");
+	CHECK(!g7_layout(8192, 8192) && !g7_layout(8191, 16), "oversized image or packed row");
+	CHECK(!g7_layout(24, 9) && !g7_layout(24, 4), "partial row or missing band");
+	CHECK(g7_layout(32, 7) && g7_pitch == 128 && g7_rows == 7, "native pitch");
+	CHECK(g7_layout(24, 10) && g7_pitch == 192 && g7_rows == 5, "pack pairs of rows");
+	uint32_t image[240];
+	for (unsigned i = 0; i < 240; i++) {
+		image[i] = g7_colors[i < 48 ? 0 : i < 144 ? 1 : 2];
+	}
+	CHECK(g7_check_pixels(image), "three unequal bands");
+	image[239] ^= 1;
+	CHECK(!g7_check_pixels(image), "missed final pixel");
+	uint32_t packets[14] = {0};
+	core_ring.memory = (vm_offset_t)packets;
+	g7_fill(1, 3, 0xff123456);
+	CHECK(ring_at == 14 && packets[1] == (1 << 16) && packets[3] == ((2 << 16) | 47),
+	    "inclusive bottom right corner");
+	CHECK(packets[5] == 0x12 && packets[7] == 0x34 && packets[9] == 0x56 && packets[11] == 0xff &&
+	    ((packets[12] >> 16) & 127) == CP_BLIT && packets[13] == 3, "solid source and CP_BLIT");
+}
+
+static void
 gen7_quiesce(void)
 {
 	g7_smmu = SMMU;
@@ -582,7 +607,7 @@ int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
-		{ "gen7_quiesce", gen7_quiesce }, { "gen7_bad_ack", gen7_bad_ack },
+		{ "gen7_fill", gen7_fill }, { "gen7_quiesce", gen7_quiesce }, { "gen7_bad_ack", gen7_bad_ack },
 		{ "quiesce_second_stream", quiesce_second_stream }, { "map_fails_between_levels", map_fails_between_levels },
 		{ "unmap_makes_no_tables", unmap_makes_no_tables }, { "stale_stop_measures_ahb", stale_stop_measures_ahb },
 		{ "stale_stop_without_ahb", stale_stop_without_ahb }, { "stop_after_cx", stop_after_cx },

@@ -649,11 +649,60 @@ g7_pair(unsigned reg, uint64_t value)
 	wr(G7_R(reg + 1), value >> 32);
 }
 
+/* Solid fills have no horizontal variation. Group whole scanlines so the
+ * 64-byte RB pitch can also describe tightly packed 32-bit boot surfaces.
+ * No padding to strip, and the final scanline must fit too. */
+#define G7_IMAGE 0x18000000u
+#define G7_GUARD 64u
+static struct gpu_block g7_image;
+static uint32_t g7_pitch, g7_rows;
+static const uint32_t g7_colors[] = { 0xffe06020, 0xff20b870, 0xff2070e0 };
+
+extern void MiniIOMobileFramebufferPanel(uint32_t *width, uint32_t *height);
+
+static bool
+g7_layout(uint32_t width, uint32_t height)
+{
+	if (!width || !height || width > 8192 || height > 8192 ||
+	    width * height > 8 * 1024 * 1024) {
+		return false;
+	}
+	uint32_t pitch = width * 4;
+	while (pitch & 63) {
+		if (height & 1) {
+			return false;
+		}
+		pitch *= 2;
+		height /= 2;
+	}
+	if (pitch / 4 > 16384 || height < 3) {
+		return false;
+	}
+	g7_pitch = pitch;
+	g7_rows = height;
+	return true;
+}
+
+static bool
+g7_surface(void)
+{
+	uint32_t width, height;
+	MiniIOMobileFramebufferPanel(&width, &height);
+	if (!g7_layout(width, height) ||
+	    !block_new(&core_space, &g7_image, G7_IMAGE, g7_pitch * g7_rows + 2 * G7_GUARD, PTE_CORE)) {
+		printf("adreno7: cannot allocate image %ux%u\n", width, height);
+		return false;
+	}
+	/* block_new zeroes the image. Only the GPU writes the colours. */
+	printf("adreno7: panel %ux%u RB pitch %u rows %u\n", width, height, g7_pitch, g7_rows);
+	return true;
+}
+
 /* No IFPC or context switching here. The restore list still needs its
  * four-word lock/header and the terminating dynamic counter triplet. */
 #define G7_RESTORE (CORE_SCRATCH_ADDRESS + 4096)
 static bool
-g7_prepare(void)
+g7_prepare(bool draw)
 {
 	uint64_t bytes = 0;
 	const uint8_t *fw = image_file("fw", "a730_sqe.fw", &bytes);
@@ -673,7 +722,7 @@ g7_prepare(void)
 	restore[5] = 0x500;
 	restore[6] = 1;
 	to_memory(core_scratch.memory, core_scratch.size);
-	return g7_context(&core_space, 2, 0);
+	return (!draw || g7_surface()) && g7_context(&core_space, 2, 0);
 }
 
 /* No timestamp packet before the authenticated transition. Drain both
@@ -702,8 +751,94 @@ g7_drain(const char *phase)
 	return !space_faulted(&core_space);
 }
 
+/* A7xx uses different SP, TPL1, CCU and event encodings from the A6xx
+ * blitter. See Freedreno a6xx.xml and Turnip r2d_setup_common. */
+static void
+g7_fill(uint32_t top, uint32_t end, uint32_t color)
+{
+	ring_register(GRAS_2D_DST_TL, top << 16);
+	ring_register(GRAS_2D_DST_BR, ((end - 1) << 16) | (g7_pitch / 4 - 1));
+	ring_register(RB_2D_SRC_SOLID_C0, (color >> 16) & 255);
+	ring_register(RB_2D_SRC_SOLID_C0 + 1, (color >> 8) & 255);
+	ring_register(RB_2D_SRC_SOLID_C0 + 2, color & 255);
+	ring_register(RB_2D_SRC_SOLID_C0 + 3, color >> 24);
+	ring_command(CP_BLIT, 1);
+	ring(3); /* BLIT_OP_SCALE with solid source */
+}
+
 static bool
-g7_command(const struct hakios_gen7 *p)
+g7_check_pixels(const volatile uint32_t *pixels)
+{
+	uint32_t at = 0;
+	for (unsigned band = 0; band < 3; band++) {
+		uint32_t end = ((band + 1) * g7_rows / 3) * (g7_pitch / 4);
+		for (; at < end; at++) {
+			uint32_t value = pixels[at];
+			if (value != g7_colors[band]) {
+				printf("adreno7: pixel %u expected %#x got %#x\n", at, g7_colors[band], value);
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
+static bool
+g7_draw(volatile uint32_t *target)
+{
+	ring_command(CP_SET_MARKER, 1);
+	ring(0xc); /* BLIT2DSCALE */
+	/* Four CCUs, each with a 256 KiB depth cache in sysmem mode. */
+	ring_register(0x88e5, (1024u / 4) << 23); /* RB_CCU_CNTL2, colour offset */
+	ring_register(RB_2D_PIXEL_CNTL, 0);
+	ring_register(RB_2D_BLIT_CNTL, BLIT_SOLID_8888);
+	ring_register(GRAS_2D_BLIT_CNTL, BLIT_SOLID_8888);
+	ring_register(0xb2d2, 1u << 29); /* TPL1_2D_SRC_CNTL, TEX_2D */
+	ring_register(0xa9bf, FORMAT_8888 << 3 | 0xfu << 12); /* SP_2D_DST_FORMAT */
+	ring_register(RB_2D_DST_INFO, DST_BGRA_LINEAR);
+	ring_register(RB_2D_DST, G7_IMAGE + G7_GUARD);
+	ring_register(RB_2D_DST + 1, 0);
+	ring_register(RB_2D_DST_PITCH, g7_pitch >> 6);
+	for (unsigned i = 0; i < 3; i++) {
+		g7_fill(i * g7_rows / 3, (i + 1) * g7_rows / 3, g7_colors[i]);
+	}
+	/* A fence in the uncached target proves the clean reached memory
+	 * before CPU readback, independently of ring progress. */
+	ring_command(CP_EVENT_WRITE, 1);
+	ring(33); /* CCU_CLEAN_COLOR */
+	ring_command(CP_EVENT_WRITE, 4);
+	ring(49 | (1u << 27)); /* CACHE_CLEAN with a 32-bit completion write */
+	ring(CORE_TARGET_ADDRESS + 64);
+	ring(0);
+	ring(0x7b117);
+	ring_command(CP_WAIT_FOR_IDLE, 0);
+	if (!g7_drain("CP_BLIT")) {
+		return false;
+	}
+	for (unsigned i = 0; i < 1000 && target[16] != 0x7b117; i++) {
+		spin_us(10);
+	}
+	hakios_barrier();
+	hakios_cache_invalidate(g7_image.memory, g7_image.memory + g7_image.size);
+	const volatile uint32_t *base = (const volatile uint32_t *)g7_image.memory;
+	uint32_t words = g7_pitch * g7_rows / 4;
+	printf("adreno7: fence %#x samples %#x/%#x/%#x\n", target[16],
+	    base[G7_GUARD / 4], base[G7_GUARD / 4 + words / 2], base[G7_GUARD / 4 + words - 1]);
+	if (target[16] != 0x7b117 || !g7_check_pixels(base + G7_GUARD / 4)) {
+		return false;
+	}
+	for (unsigned i = 0; i < G7_GUARD / 4; i++) {
+		if (base[i] || base[G7_GUARD / 4 + words + i]) {
+			printf("adreno7: image guard overwritten\n");
+			return false;
+		}
+	}
+	printf("adreno7: CP_BLIT verified %u pixels and guards\n", words);
+	return true;
+}
+
+static bool
+g7_command(const struct hakios_gen7 *p, bool draw)
 {
 	volatile uint32_t *target = (volatile uint32_t *)block_uncached(&core_target);
 	if (!target || target[1]) {
@@ -803,13 +938,13 @@ g7_command(const struct hakios_gen7 *p)
 			return false;
 		}
 	}
-	return true;
+	return !draw || g7_draw(target);
 }
 
 static void
 gen7_probe(const struct hakios_gen7 *p, uint32_t test)
 {
-	if (p->chip_id != 0x07030002 || test > 4 || g7_gmu) {
+	if (p->chip_id != 0x07030002 || test > 5 || g7_gmu) {
 		return;
 	}
 	printf("adreno7: chip %#x test %u\n", p->chip_id, test);
@@ -837,13 +972,13 @@ gen7_probe(const struct hakios_gen7 *p, uint32_t test)
 	if (test >= 2) {
 		bool ok = g7_boot(p);
 		if (ok && test >= 4) {
-			ok = g7_prepare();
+			ok = g7_prepare(test >= 5);
 		}
 		if (ok && test >= 3) {
 			ok = g7_power(p);
 		}
 		if (ok && test >= 4) {
-			ok = g7_command(p);
+			ok = g7_command(p, test >= 5);
 		}
 		bool fault = g7_slots && space_faulted(&gmu_space);
 		if (g7_slots > 2 && space_faulted(&core_space)) {
