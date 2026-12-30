@@ -3544,6 +3544,34 @@ publishAccelerator(IOService * provider)
 	OSSafeReleaseNULL(accelerator);
 }
 
+/* Stop console drawing before either the CPU or GPU takes over the boot surface. */
+static void
+releaseBootConsole(void)
+{
+	static bool graphics = false;
+	if (!graphics) {
+		/* Direct GPU presentation bypasses drawLayer's console handover. */
+		graphics = true;
+		PE_initialize_console(NULL, kPEGraphicsMode);
+		PE_initialize_console(NULL, kPEReleaseScreen);
+	}
+}
+
+/* The one-shot GPU test can only target the current, tightly packed boot
+ * framebuffer. It cannot supply an address or request additional pages. */
+extern "C" const volatile uint32_t *
+MiniIOMobileFramebufferTake(uint32_t bytes, uint64_t * physical)
+{
+	if (!vinfo.v_baseaddr || !vinfo.v_physaddr || (vinfo.v_physaddr & 4095) ||
+	    vinfo.v_depth != 32 || (uint64_t) vinfo.v_width * 4 != vinfo.v_rowbytes ||
+	    (uint64_t) vinfo.v_rowbytes * vinfo.v_height != bytes) {
+		return NULL;
+	}
+	releaseBootConsole();
+	*physical = vinfo.v_physaddr;
+	return (const volatile uint32_t *) vinfo.v_baseaddr;
+}
+
 /*
  * A picture from inside the kernel (the GPU driver's first ones): rows of 32-bit pixels, put at
  * the top left corner of the panel as they are and cut to its size.
@@ -3551,19 +3579,13 @@ publishAccelerator(IOService * provider)
 extern "C" void
 MiniIOMobileFramebufferShow(const uint8_t * pixels, uint32_t width, uint32_t height, uint32_t rowBytes)
 {
-	static bool graphics = false;
 	uint32_t columns = width < vinfo.v_width ? width : (uint32_t) vinfo.v_width;
 	uint32_t rows = height < vinfo.v_height ? height : (uint32_t) vinfo.v_height;
 
 	if (vinfo.v_baseaddr == 0 || vinfo.v_depth != 32) {
 		return;
 	}
-	if (!graphics) {
-		/* Direct GPU presentation bypasses drawLayer's console handover. */
-		graphics = true;
-		PE_initialize_console(NULL, kPEGraphicsMode);
-		PE_initialize_console(NULL, kPEReleaseScreen);
-	}
+	releaseBootConsole();
 	for (uint32_t y = 0; y < rows; y++) {
 		memcpy((void *) (vinfo.v_baseaddr + (size_t) y * vinfo.v_rowbytes), pixels + (size_t) y * rowBytes,
 		    (size_t) columns * 4);

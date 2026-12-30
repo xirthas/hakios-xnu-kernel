@@ -19,7 +19,7 @@ beside the code, so the file named in each heading has the full explanation.
 | Argument | What the source says |
 | --- | --- |
 | `adreno` | adreno=N performs steps 1 to N and stops; a step says what it is about to touch before it touches it and what it found after, reads come before writes, and a step that does not find what it needs ends the sequence instead of going on blind. |
-| `adreno7` | adreno7=N runs a cold A730v3 probe through stage N (1 clocks, 2 GMU and HFI, 3 GX power, 4 authenticated ZAP and two CP memory writes, 5 offscreen solid fills), then stops DMA. |
+| `adreno7` | adreno7=N runs a cold A730v3 probe through stage N (1 clocks, 2 GMU and HFI, 3 GX power, 4 authenticated ZAP and two CP memory writes, 5 offscreen solid fills, 6 GPU copy to the boot framebuffer), then stops DMA. |
 | `adreno_blind` | adreno_blind=1: the command processor is started with its microcode at an address where nothing is. |
 | `adreno_dirty` | adreno_dirty=1 makes every ending a panic's in this respect, to see that work. |
 | `adreno_fine` | adreno_fine=1 the newest step waits like that before every single access |

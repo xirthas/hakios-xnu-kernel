@@ -4622,7 +4622,8 @@ hakios_adreno_init(void)
 
 	const struct hakios_board *board = hakios_board();
 	/* adreno7=N runs a cold A730v3 probe through stage N (1 clocks, 2 GMU and HFI,
-	 * 3 GX power, 4 authenticated ZAP and two CP memory writes, 5 offscreen solid fills), then stops DMA. */
+	 * 3 GX power, 4 authenticated ZAP and two CP memory writes, 5 offscreen solid fills,
+	 * 6 GPU copy to the boot framebuffer), then stops DMA. */
 	uint32_t test = 0;
 	if (board && board->gen7.chip_id && PE_parse_boot_argn("adreno7", &test, sizeof(test)) && test) {
 		gen7_probe(&board->gen7, test);

@@ -837,6 +837,69 @@ g7_draw(volatile uint32_t *target)
 	return true;
 }
 
+#define G7_SCANOUT 0x20000000u
+#define G7_COPY_BYTES (64u * 1024)
+extern const volatile uint32_t *MiniIOMobileFramebufferTake(uint32_t bytes, uint64_t *physical);
+
+/* The SQE copies the verified image. Keep even the largest accepted frame
+ * below the non-wrapping probe ring limit, including its initial commands. */
+static bool
+g7_copy(uint32_t bytes)
+{
+	uint32_t packets = (bytes + G7_COPY_BYTES - 1) / G7_COPY_BYTES;
+	if (!bytes || (bytes & 3) || bytes > 32u * 1024 * 1024 ||
+	    ring_at + packets * 6 + 2 >= RING_WORDS) {
+		return false;
+	}
+	for (uint32_t offset = 0; offset < bytes; offset += G7_COPY_BYTES) {
+		uint32_t left = bytes - offset;
+		ring_command(0x75, 5); /* CP_MEMCPY, count in dwords, source then destination */
+		ring((left < G7_COPY_BYTES ? left : G7_COPY_BYTES) / 4);
+		ring(G7_IMAGE + G7_GUARD + offset);
+		ring(0);
+		ring(G7_SCANOUT + offset);
+		ring(0);
+	}
+	ring_command(0x12, 0); /* CP_WAIT_MEM_WRITES */
+	ring_command(CP_WAIT_FOR_IDLE, 0);
+	return true;
+}
+
+static bool
+g7_present(void)
+{
+	/* Only add the scanout mapping after the private blit and its guards
+	 * passed. The display controller keeps scanning the boot address. */
+	uint32_t bytes = g7_pitch * g7_rows;
+	uint64_t phys;
+	const volatile uint32_t *screen = MiniIOMobileFramebufferTake(bytes, &phys);
+	if (!screen || phys > PTE_ADDRESS - bytes) {
+		printf("adreno7: no packed boot framebuffer\n");
+		return false;
+	}
+	hakios_barrier();
+	for (uint32_t offset = 0; offset < bytes; offset += 4096) {
+		if (!space_map(&core_space, G7_SCANOUT + offset, phys + offset, PTE_CORE)) {
+			return false;
+		}
+	}
+	space_commit(&core_space);
+	vm_offset_t cb = g7_smmu + smmu_context(&core_space);
+	wr(cb + SMMU_CB_TLBIASID, 2); /* same ASID as g7_context */
+	wr(cb + SMMU_CB_TLBSYNC, 0);
+	hakios_barrier();
+	if (!g7_wait(cb + SMMU_CB_TLBSTATUS, 1, 0, "scanout TLB sync") ||
+	    !g7_copy(bytes) || !g7_drain("CP_MEMCPY")) {
+		return false;
+	}
+	hakios_barrier();
+	if (!g7_check_pixels(screen)) {
+		return false;
+	}
+	printf("adreno7: CP_MEMCPY verified %u scanout bytes\n", bytes);
+	return true;
+}
+
 static bool
 g7_command(const struct hakios_gen7 *p, bool draw)
 {
@@ -944,7 +1007,7 @@ g7_command(const struct hakios_gen7 *p, bool draw)
 static void
 gen7_probe(const struct hakios_gen7 *p, uint32_t test)
 {
-	if (p->chip_id != 0x07030002 || test > 5 || g7_gmu) {
+	if (p->chip_id != 0x07030002 || test > 6 || g7_gmu) {
 		return;
 	}
 	printf("adreno7: chip %#x test %u\n", p->chip_id, test);
@@ -979,6 +1042,9 @@ gen7_probe(const struct hakios_gen7 *p, uint32_t test)
 		}
 		if (ok && test >= 4) {
 			ok = g7_command(p, test >= 5);
+		}
+		if (ok && test >= 6) {
+			ok = g7_present();
 		}
 		bool fault = g7_slots && space_faulted(&gmu_space);
 		if (g7_slots > 2 && space_faulted(&core_space)) {

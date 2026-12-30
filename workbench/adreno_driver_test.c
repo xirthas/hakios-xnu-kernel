@@ -133,6 +133,7 @@ void loader_return(void) {}
 void MiniIOMobileFramebufferShow(const uint8_t *pixels __unused, uint32_t width __unused, uint32_t height __unused,
     uint32_t row_bytes __unused) {}
 void MiniIOMobileFramebufferPanel(uint32_t *width, uint32_t *height) { *width = *height = 0; }
+const volatile uint32_t *MiniIOMobileFramebufferTake(uint32_t bytes __unused, uint64_t *physical __unused) { return NULL; }
 void HakiosGPUStart(void) {}
 void HakiosGPUStop(void) {}
 /* what the GPU's user clients hold, from BoardGPU.cpp (for the log at a fault): none here */
@@ -561,6 +562,23 @@ gen7_fill(void)
 }
 
 static void
+gen7_copy(void)
+{
+	static uint32_t packets[RING_WORDS];
+	core_ring.memory = (vm_offset_t)packets;
+	CHECK(!g7_copy(0) && !g7_copy(3) && !g7_copy(~3u) && !ring_at, "invalid copy length");
+	CHECK(g7_copy(G7_COPY_BYTES + 12) && ring_at == 14, "split last partial packet");
+	CHECK(packets[1] == G7_COPY_BYTES / 4 && packets[2] == G7_IMAGE + G7_GUARD &&
+	    packets[4] == G7_SCANOUT, "skip leading guard");
+	CHECK(packets[7] == 3 && packets[8] == packets[2] + G7_COPY_BYTES &&
+	    packets[10] == packets[4] + G7_COPY_BYTES, "exact final three pixels");
+	CHECK(((packets[12] >> 16) & 127) == 0x12 && ((packets[13] >> 16) & 127) == CP_WAIT_FOR_IDLE,
+	    "wait for memory writes and idle");
+	ring_at = RING_WORDS - 8;
+	CHECK(!g7_copy(4) && ring_at == RING_WORDS - 8, "wrapped one-shot ring");
+}
+
+static void
 gen7_quiesce(void)
 {
 	g7_smmu = SMMU;
@@ -607,7 +625,8 @@ int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
-		{ "gen7_fill", gen7_fill }, { "gen7_quiesce", gen7_quiesce }, { "gen7_bad_ack", gen7_bad_ack },
+		{ "gen7_fill", gen7_fill }, { "gen7_copy", gen7_copy },
+		{ "gen7_quiesce", gen7_quiesce }, { "gen7_bad_ack", gen7_bad_ack },
 		{ "quiesce_second_stream", quiesce_second_stream }, { "map_fails_between_levels", map_fails_between_levels },
 		{ "unmap_makes_no_tables", unmap_makes_no_tables }, { "stale_stop_measures_ahb", stale_stop_measures_ahb },
 		{ "stale_stop_without_ahb", stale_stop_without_ahb }, { "stop_after_cx", stop_after_cx },
