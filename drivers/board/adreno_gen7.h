@@ -690,7 +690,7 @@ g7_layout(uint32_t width, uint32_t height, bool draw_3d)
 	return true;
 }
 
-static bool g7_draw_prepare(bool textured);
+static bool g7_draw_prepare(uint32_t test);
 
 static bool
 g7_surface(uint32_t test)
@@ -706,7 +706,7 @@ g7_surface(uint32_t test)
 	/* block_new zeroes the image. Only the GPU writes the colours. */
 	printf("adreno7: panel %ux%u %s pitch %u rows %u\n", width, height,
 	    draw_3d ? "packed" : "RB", g7_pitch, g7_rows);
-	return !draw_3d || g7_draw_prepare(test == 8);
+	return !draw_3d || g7_draw_prepare(test);
 }
 
 /* No IFPC or context switching here. The restore list still needs its
@@ -1060,7 +1060,7 @@ g7_command(const struct hakios_gen7 *p, bool draw)
 static void
 gen7_probe(const struct hakios_gen7 *p, uint32_t test)
 {
-	if (p->chip_id != 0x07030002 || test > 8 || g7_gmu) {
+	if (p->chip_id != 0x07030002 || test > 10 || g7_gmu) {
 		return;
 	}
 	printf("adreno7: chip %#x test %u\n", p->chip_id, test);

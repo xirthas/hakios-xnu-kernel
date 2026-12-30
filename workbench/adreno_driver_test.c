@@ -141,7 +141,7 @@ int hakios_gpu_memory_report(char *out, size_t room) { if (room > 0) { out[0] = 
 void hakios_tl(const char *format __unused, ...) {}
 
 /* the small image's files: none, unless a scenario puts one there */
-static const uint8_t *image_data;
+static const uint8_t *image_data, *overlay_data;
 static uint64_t image_size;
 
 const uint8_t *
@@ -149,7 +149,7 @@ hakios_image_file(const char *dir __unused, const char *name __unused, uint64_t 
 {
 	*disk_out = 1;
 	*size = image_size;
-	return image_data;
+	return !strcmp(name, "overlay.bgra") ? overlay_data : image_data;
 }
 
 /* allocations of the kernel's memory, of which the one numbered fail_allocation (from 1) is refused */
@@ -585,11 +585,11 @@ static void
 gen7_triangle(void)
 {
 	static uint32_t image[801 * 803];
-	CHECK(g7_layout(767, 800, true) && !g7_draw_prepare(false), "narrow panel");
-	CHECK(g7_layout(800, 767, true) && !g7_draw_prepare(false), "short panel");
+	CHECK(g7_layout(767, 800, true) && !g7_draw_prepare(7), "narrow panel");
+	CHECK(g7_layout(800, 767, true) && !g7_draw_prepare(7), "short panel");
 	CHECK(!allocations, "allocated a tile that cannot fit");
 	CHECK(!g7_layout(801, 803, false) && g7_layout(801, 803, true), "odd packed stride");
-	CHECK(g7_pitch == 801 * 4 && g7_rows == 803 && g7_draw_prepare(false), "native layout");
+	CHECK(g7_pitch == 801 * 4 && g7_rows == 803 && g7_draw_prepare(7), "native layout");
 	if (!g7_tile.memory) {
 		return;
 	}
@@ -619,13 +619,14 @@ gen7_triangle(void)
 }
 
 static void
-gen7_draw_packets(bool textured)
+gen7_draw_packets(bool textured, unsigned expected_draws)
 {
 	static uint32_t packets[RING_WORDS];
 	core_ring.memory = (vm_offset_t)packets;
 	g7_draw_state();
 	unsigned draws = 0, programs = 0;
-	bool bound = false, sampler = false;
+	bool sampler = false;
+	uint32_t descriptor = 0, blend = 0, factors = 0;
 	for (unsigned i = 0; i < ring_at;) {
 		uint32_t header = packets[i++];
 		unsigned type = header >> 28, count = header & (type == 4 ? 127 : 16383);
@@ -639,23 +640,28 @@ gen7_draw_packets(bool textured)
 			if (regno == 0xa983 && packets[i] == G7_FS) { programs |= 2; }
 			if (regno == 0x8825 && packets[i] == G7_MRT) { programs |= 4; }
 			if (regno == 0xa010 && packets[i] == G7_VBO) { programs |= 8; }
-			if (regno == 0xab0a && packets[i] == (G7_DESC | 3)) { bound = true; }
+			if (regno == 0xab0a) { descriptor = packets[i]; }
+			if (regno == 0x8820) { blend = packets[i]; }
+			if (regno == 0x8821) { factors = packets[i]; }
 			if (regno == 0xab04 && packets[i] == 0x103) { sampler = true; }
 		} else if (((header >> 16) & 127) == 0x38) {
-			CHECK(bound == textured && sampler == textured, "descriptor binding and sampler");
+			uint32_t expected = textured ? (G7_DESC + draws * 128) | 3 : 0;
+			CHECK(descriptor == expected && sampler == textured, "descriptor binding and sampler");
+			CHECK(blend == (draws ? 0x783 : 0x780) && factors == (draws ? 0x07010701 : 0),
+			    "enable source-over only on second draw");
 			CHECK(programs == 15 && count == 3 && packets[i] == (textured ? 0xd86 : 0xd84) &&
 			    packets[i + 1] == 1 && packets[i + 2] == (textured ? 4 : 3), "primitive and vertex count");
 			draws++;
 		}
 		i += count;
 	}
-	CHECK(draws == 1, "expected one draw");
+	CHECK(draws == expected_draws, "unexpected draw count");
 }
 
 static void
 gen7_triangle_packets(void)
 {
-	gen7_draw_packets(false);
+	gen7_draw_packets(false, 1);
 }
 
 static void
@@ -663,14 +669,14 @@ gen7_texture(void)
 {
 	static uint32_t source[64][96];
 	static uint32_t tile[768][768];
-	CHECK(!g7_texture_prepare(NULL), "accepted missing file");
+	CHECK(!g7_texture_prepare(NULL, 0), "accepted missing file");
 	image_data = (const uint8_t *)source;
 	image_size = sizeof(source) - 1;
-	CHECK(!g7_texture_prepare(NULL), "accepted short file");
+	CHECK(!g7_texture_prepare(NULL, 0), "accepted short file");
 	image_size += 2;
-	CHECK(!g7_texture_prepare(NULL), "accepted oversized file");
+	CHECK(!g7_texture_prepare(NULL, 0), "accepted oversized file");
 	image_size = sizeof(source);
-	CHECK(!g7_texture_prepare(NULL) && !allocations, "accepted blank file");
+	CHECK(!g7_texture_prepare(NULL, 0) && !allocations, "accepted blank file");
 	/* Write a distinct colour per texel and expand by replication.
 	 * This reference does not use the GPU's padded row pitch. */
 	for (unsigned y = 0; y < 64; y++) {
@@ -683,7 +689,7 @@ gen7_texture(void)
 			}
 		}
 	}
-	bool ready = g7_layout(801, 803, true) && g7_draw_prepare(true);
+	bool ready = g7_layout(801, 803, true) && g7_draw_prepare(8);
 	CHECK(ready, "texture upload failed");
 	if (!ready) {
 		return;
@@ -692,7 +698,7 @@ gen7_texture(void)
 	CHECK(desc[1] == 0x200060 && desc[2] == 0x20010002 && desc[4] == G7_TEXTURE &&
 	    desc[16] == 0x920, "texture dimensions, pitch, address and nearest sampler");
 	for (unsigned y = 0; y < 64; y++) {
-		const uint32_t *row = (const uint32_t *)(g7_texture.memory + y * 512);
+		const uint32_t *row = (const uint32_t *)(g7_texture[0].memory + y * 512);
 		CHECK(!memcmp(row, source[y], 384) && !row[96] && !row[127], "padded row %u", y);
 	}
 	CHECK(g7_texture_check(&tile[0][0]), "valid 7x texture rejected");
@@ -704,7 +710,64 @@ gen7_texture(void)
 	tile[607][719] = source[63][95];
 	tile[608][719] = source[63][95];
 	CHECK(!g7_texture_check(&tile[0][0]), "missed write outside the rectangle");
-	gen7_draw_packets(true);
+	gen7_draw_packets(true, 1);
+}
+
+static void
+gen7_linear(void)
+{
+	static uint32_t source[64 * 96];
+	for (unsigned i = 0; i < 64 * 96; i++) {
+		source[i] = 0xff000000;
+	}
+	source[1] = 0xff310000;
+	source[96] = 0xff003100;
+	source[97] = 0xff000031;
+	source[64 * 96 - 1] = 0xffffffff;
+	image_data = (const uint8_t *)source;
+	image_size = sizeof(source);
+	CHECK(g7_bilinear(image_data, 0, 0) == 0xff000000 &&
+	    g7_bilinear(image_data, 671, 447) == 0xffffffff, "clamp to edge");
+	CHECK(g7_bilinear(image_data, 10, 3) == source[1], "texel centre");
+	/* At (5,6), the horizontal and vertical fractions are 2/7 and
+	 * 3/7. The four weights are 20, 8, 15 and 6 divided by 49. */
+	CHECK(g7_bilinear(image_data, 5, 6) == 0xff080f06, "four neighbouring texels");
+	if (!g7_layout(801, 803, true) || !g7_draw_prepare(9)) {
+		CHECK(false, "bilinear setup failed");
+		return;
+	}
+	const uint32_t *desc = (const uint32_t *)(g7_program.memory + G7_DESC - G7_SHADER);
+	CHECK(desc[16] == 0x92a, "linear minification and magnification");
+	gen7_draw_packets(true, 1);
+}
+
+static void
+gen7_blend(void)
+{
+	static uint32_t background[64 * 96], overlay[64 * 96];
+	CHECK(g7_over(0, 0xff883322) == 0xff883322, "transparent source");
+	CHECK(g7_over(0xff204080, 0xff883322) == 0xff204080, "opaque source");
+	CHECK(g7_over(0x80800000, 0xff0000ff) == 0xff80007f, "premultiplied half red over blue");
+	CHECK(g7_over(0x80800000, 0x80000080) == 0xc0800040, "destination alpha");
+	for (unsigned i = 0; i < 64 * 96; i++) {
+		background[i] = 0xff000000 | i;
+	}
+	image_size = sizeof(background);
+	image_data = (const uint8_t *)background;
+	overlay_data = (const uint8_t *)overlay;
+	overlay[0] = 0xffffffff;
+	CHECK(!g7_texture_prepare(NULL, 1), "accepted overlay without partial alpha");
+	overlay[1] = 0x80ff0000;
+	CHECK(!g7_texture_prepare(NULL, 1), "accepted RGB above alpha");
+	overlay[1] = 0x80800000;
+	if (!g7_layout(801, 803, true) || !g7_draw_prepare(10)) {
+		CHECK(false, "source-over setup failed");
+		return;
+	}
+	const uint32_t *desc = (const uint32_t *)(g7_program.memory + G7_DESC - G7_SHADER);
+	CHECK(desc[4] == G7_TEXTURE && desc[36] == G7_TEXTURE + 32768 &&
+	    desc[16] == 0x92a && desc[48] == 0x92a, "independent texture addresses and samplers");
+	gen7_draw_packets(true, 2);
 }
 
 static void
@@ -756,7 +819,7 @@ main(int argc, char **argv)
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "gen7_fill", gen7_fill }, { "gen7_copy", gen7_copy },
 		{ "gen7_triangle", gen7_triangle }, { "gen7_triangle_packets", gen7_triangle_packets },
-		{ "gen7_texture", gen7_texture },
+		{ "gen7_texture", gen7_texture }, { "gen7_linear", gen7_linear }, { "gen7_blend", gen7_blend },
 		{ "gen7_quiesce", gen7_quiesce }, { "gen7_bad_ack", gen7_bad_ack },
 		{ "quiesce_second_stream", quiesce_second_stream }, { "map_fails_between_levels", map_fails_between_levels },
 		{ "unmap_makes_no_tables", unmap_makes_no_tables }, { "stale_stop_measures_ahb", stale_stop_measures_ahb },

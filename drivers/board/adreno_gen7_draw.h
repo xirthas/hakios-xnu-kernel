@@ -1,5 +1,5 @@
 /*
- * One direct, single-sample Gen7.4 draw, included by adreno_gen7.h. No
+ * Direct, single-sample Gen7.4 draws, included by adreno_gen7.h. No
  * userspace programs, addresses or command buffers. Register and ISA
  * references: Freedreno a6xx.xml, adreno_pm4.xml and Turnip 25.0.7
  * (sysmem, chip 0x07030002). Register offsets are in dwords.
@@ -28,24 +28,33 @@ static uint32_t g7_left, g7_top;
 #define G7_TEX_H 64u
 #define G7_TEX_PITCH 512u
 #define G7_SCALE 7u
-static struct gpu_block g7_texture;
-static const uint8_t *g7_source;
+#define G7_LAYER_BYTES (G7_TEX_PITCH * G7_TEX_H)
+#define G7_DESC_BYTES 128u
+static struct gpu_block g7_texture[2];
+static const uint8_t *g7_source[2];
+static bool g7_linear;
 
 static const char *
 g7_draw_name(void)
 {
-	return g7_source ? "texture" : "triangle";
+	if (g7_source[1]) {
+		return "source-over";
+	}
+	return g7_source[0] ? (g7_linear ? "bilinear" : "nearest") : "triangle";
 }
 
 static bool
-g7_texture_prepare(uint8_t *program)
+g7_texture_prepare(uint8_t *program, unsigned layer)
 {
+	const char *name = layer ? "overlay.bgra" : "texture.bgra";
+	struct gpu_block *texture = &g7_texture[layer];
+	const uint32_t address = G7_TEXTURE + layer * G7_LAYER_BYTES;
 	uint64_t bytes = 0;
 	/* This is a generated test asset, so skip the firmware lookup hint. */
 	int disk;
-	const uint8_t *source = hakios_image_file("gpu", "texture.bgra", &bytes, &disk);
+	const uint8_t *source = hakios_image_file("gpu", name, &bytes, &disk);
 	if (!source || bytes != G7_TEX_W * G7_TEX_H * 4) {
-		printf("adreno7: expected packed 96x64 BGRA8 in /gpu/texture.bgra\n");
+		printf("adreno7: expected packed 96x64 BGRA8 in /gpu/%s\n", name);
 		return false;
 	}
 	/* A blank or solid input could hide a failed draw or constant UVs. */
@@ -57,15 +66,32 @@ g7_texture_prepare(uint8_t *program)
 		printf("adreno7: need a non-uniform test texture\n");
 		return false;
 	}
-	if (!block_new(&core_space, &g7_texture, G7_TEXTURE, G7_TEX_PITCH * G7_TEX_H, PTE_CORE | PTE_READ_ONLY)) {
+	/* Reject a vacuous blend test and straight-alpha data with RGB > A.
+	 * An opaque bottom layer also gives a strict output alpha invariant. */
+	if (layer || g7_linear) {
+		unsigned coverage = 0;
+		for (unsigned i = 0; i < bytes; i += 4) {
+			uint8_t a = source[i + 3];
+			if ((!layer && a != 255) || source[i] > a || source[i + 1] > a || source[i + 2] > a) {
+				printf("adreno7: invalid alpha in %s at texel %u\n", name, i / 4);
+				return false;
+			}
+			coverage |= a == 0 ? 1 : a == 255 ? 2 : 4;
+		}
+		if (layer && coverage != 7) {
+			printf("adreno7: need transparent, opaque and partial alpha\n");
+			return false;
+		}
+	}
+	if (!block_new(&core_space, texture, address, G7_LAYER_BYTES, PTE_CORE | PTE_READ_ONLY)) {
 		return false;
 	}
 	/* Keep the input tightly packed on disk. A linear texture needs
 	 * a padded pitch even though the sampler only sees 96 texels. */
 	for (unsigned y = 0; y < G7_TEX_H; y++) {
-		memcpy((void *)(g7_texture.memory + y * G7_TEX_PITCH), source + y * G7_TEX_W * 4, G7_TEX_W * 4);
+		memcpy((void *)(texture->memory + y * G7_TEX_PITCH), source + y * G7_TEX_W * 4, G7_TEX_W * 4);
 	}
-	to_memory(g7_texture.memory, g7_texture.size);
+	to_memory(texture->memory, texture->size);
 	/* A6XX_TEX_CONST and A6XX_TEX_SAMP on A7xx. One mip level,
 	 * no UBWC. The remaining fields start at zero in the program page. */
 	const uint32_t descriptors[32] = {
@@ -73,19 +99,19 @@ g7_texture_prepare(uint8_t *program)
 		[1] = (G7_TEX_H << 15) | G7_TEX_W,
 		[2] = (1u << 29) | (G7_TEX_PITCH << 7) | 2, /* 2D, pitch aligned to 256 */
 		[3] = (G7_TEX_PITCH * G7_TEX_H) >> 12,
-		[4] = G7_TEXTURE,
+		[4] = address,
 		[5] = 1u << 17, /* depth 1 */
-		[16] = 0x920 /* nearest, clamp to edge on all axes */
+		[16] = 0x920 | (g7_linear ? 0xa : 0) /* clamp to edge, XY min/mag filters */
 	};
-	memcpy(program + (G7_DESC - G7_SHADER), descriptors, sizeof(descriptors));
-	printf("adreno7: texture %ux%u BGRA8 from md%d, GPU pitch %u\n",
-	    G7_TEX_W, G7_TEX_H, disk, G7_TEX_PITCH);
-	g7_source = source;
+	memcpy(program + (G7_DESC - G7_SHADER) + layer * G7_DESC_BYTES, descriptors, sizeof(descriptors));
+	printf("adreno7: %s %ux%u BGRA8 from md%d, GPU pitch %u\n",
+	    name, G7_TEX_W, G7_TEX_H, disk, G7_TEX_PITCH);
+	g7_source[layer] = source;
 	return true;
 }
 
 static bool
-g7_draw_prepare(bool textured)
+g7_draw_prepare(uint32_t test)
 {
 	const uint32_t width = g7_pitch / 4, height = g7_rows;
 	/* Native instructions, little-endian pairs. The VS scales xy by
@@ -137,8 +163,9 @@ g7_draw_prepare(bool textured)
 	g7_top = (height - G7_SIDE) / 2;
 	uint8_t *program = (uint8_t *)g7_program.memory;
 	memcpy(program, vs, sizeof(vs));
-	if (textured) {
-		if (!g7_texture_prepare(program)) {
+	if (test >= 8) {
+		g7_linear = test >= 9;
+		if (!g7_texture_prepare(program, 0) || (test == 10 && !g7_texture_prepare(program, 1))) {
 			return false;
 		}
 		memcpy(program + (G7_FS - G7_SHADER), sample_fs, sizeof(sample_fs));
@@ -154,7 +181,7 @@ g7_draw_prepare(bool textured)
 static void
 g7_draw_state(void)
 {
-	const bool textured = g7_source != NULL;
+	const bool textured = g7_source[0] != NULL;
 	const uint32_t count = textured ? 4 : 3;
 	/* BR only, no visibility pass. Render into linear system memory. */
 	ring_command(0x17, 1);
@@ -330,15 +357,29 @@ g7_draw_state(void)
 	ring_register(0x9108, 3);
 	ring_register(0x9809, 3);
 	ring_register(0x9307, 3);
-	if (textured) {
-		ring_register(0xab0a, G7_DESC | 3); /* SP_BINDLESS_BASE[0], 64-byte descriptors */
-		ring_register(0xab0b, 0);
-		ring_register(0xab1f, 0x1fe0000); /* invalidate descriptor cache */
+	/* Keep MRT0 live across both draws. With premultiplied inputs the
+	 * blend unit uses ONE and ONE_MINUS_SRC_ALPHA for RGB and alpha.
+	 * Only the descriptor pair and blend state change for draw two. */
+	unsigned layers = g7_source[1] ? 2 : 1;
+	for (unsigned layer = 0; layer < layers; layer++) {
+		if (layer) {
+			ring_command(CP_WAIT_FOR_IDLE, 0);
+			ring_register(0xa989, 0x101); /* SP_BLEND_CNTL */
+			ring_register(0x8865, 0xffff0101); /* RB_BLEND_CNTL */
+			ring_register(0x8820, 0x783); /* MRT0 RGBA writes and blending */
+			ring_register(0x8821, 0x07010701); /* MRT0 BLEND_CONTROL */
+		}
+		if (textured) {
+			uint32_t base = G7_DESC + layer * G7_DESC_BYTES;
+			ring_register(0xab0a, base | 3); /* SP_BINDLESS_BASE[0], 64-byte descriptors */
+			ring_register(0xab0b, 0);
+			ring_register(0xab1f, 0x1fe0000); /* invalidate descriptor cache */
+		}
+		ring_command(0x38, 3); /* CP_DRAW_INDX_OFFSET */
+		ring(textured ? 0xd86 : 0xd84); /* triangle strip or list, automatic indices */
+		ring(1);
+		ring(count);
 	}
-	ring_command(0x38, 3); /* CP_DRAW_INDX_OFFSET */
-	ring(textured ? 0xd86 : 0xd84); /* triangle strip or list, automatic indices */
-	ring(1);
-	ring(count);
 }
 
 /* Compute barycentric weights at pixel centres, in half pixels. The
@@ -378,28 +419,94 @@ g7_triangle_check(const volatile uint32_t *pixels)
 	return true;
 }
 
-/* Validate the full target against the original packed file, independent
- * of the GPU pitch. This checks both primitives and their shared edge. */
+/* Integer reference for a 7x magnification. Pixel 3 is the centre of
+ * texel 0. Clamp both axes to the last texel before choosing neighbours.
+ * Keep the four weights unrounded until the final division. */
+static uint32_t
+g7_bilinear(const uint8_t *src, unsigned u, unsigned v)
+{
+	const unsigned n = G7_SCALE;
+	unsigned x = u > n / 2 ? u - n / 2 : 0;
+	unsigned y = v > n / 2 ? v - n / 2 : 0;
+	unsigned dx = x % n, dy = y % n;
+	unsigned right = x / n + 1 < G7_TEX_W ? 4 : 0;
+	unsigned below = y / n + 1 < G7_TEX_H ? 4 * G7_TEX_W : 0;
+	src += 4 * ((y / n) * G7_TEX_W + x / n);
+	uint32_t result = 0;
+	for (unsigned c = 0; c < 4; c++) {
+		unsigned top = src[c] * (n - dx) + src[c + right] * dx;
+		unsigned bottom = src[c + below] * (n - dx) + src[c + below + right] * dx;
+		unsigned value = (top * (n - dy) + bottom * dy + n * n / 2) / (n * n);
+		result |= value << (8 * c);
+	}
+	return result;
+}
+
+static uint32_t
+g7_over(uint32_t src, uint32_t dst)
+{
+	uint32_t result = 0;
+	unsigned inverse = 255 - (src >> 24);
+	for (unsigned shift = 0; shift < 32; shift += 8) {
+		unsigned a = (src >> shift) & 255, b = (dst >> shift) & 255;
+		result |= (a + (b * inverse + 127) / 255) << shift;
+	}
+	return result;
+}
+
+/* Compare every pixel against the packed files, independently of GPU
+ * pitch. Only filtered RGB components can incur rounding error. */
 static bool
 g7_texture_check(const volatile uint32_t *pixels)
 {
 	const uint32_t left = (G7_SIDE - G7_SCALE * G7_TEX_W) / 2;
 	const uint32_t top = (G7_SIDE - G7_SCALE * G7_TEX_H) / 2;
+	unsigned peak = 0, over_one = 0, mismatches = 0;
 	for (uint32_t y = 0; y < G7_SIDE; y++) {
 		for (uint32_t x = 0; x < G7_SIDE; x++) {
 			uint32_t u = x - left, v = y - top;
 			uint32_t want = 0, got = pixels[y * G7_SIDE + x];
+			unsigned limit = 0;
 			if (u < G7_TEX_W * G7_SCALE && v < G7_TEX_H * G7_SCALE) {
-				unsigned texel = (v / G7_SCALE) * G7_TEX_W + u / G7_SCALE;
-				memcpy(&want, g7_source + 4 * texel, sizeof(want));
+				if (g7_linear) {
+					want = g7_bilinear(g7_source[0], u, v);
+					/* The interpolated UV and filter weights have finite
+					 * precision. Allow two RGB levels on filtered pixels
+					 * only. Alpha, the border and nearest stay exact. */
+					limit = 2;
+					if (g7_source[1]) {
+						want = g7_over(g7_bilinear(g7_source[1], u, v), want);
+					}
+				} else {
+					unsigned texel = (v / G7_SCALE) * G7_TEX_W + u / G7_SCALE;
+					memcpy(&want, g7_source[0] + 4 * texel, sizeof(want));
+				}
 			}
-			if (got != want) {
-				printf("adreno7: texture mismatch at %u,%u expected %#x got %#x\n", x, y, want, got);
-				return false;
+			if (got == want) {
+				continue;
+			}
+			unsigned error = 0;
+			for (unsigned shift = 0; shift < 24; shift += 8) {
+				unsigned a = (got >> shift) & 255, b = (want >> shift) & 255;
+				unsigned delta = a > b ? a - b : b - a;
+				if (delta > error) {
+					error = delta;
+				}
+			}
+			if (error > peak) {
+				peak = error;
+			}
+			over_one += error > 1;
+			if ((got >> 24) != (want >> 24) || error > limit) {
+				if (!mismatches++) {
+					printf("adreno7: texture mismatch at %u,%u expected %#x got %#x\n", x, y, want, got);
+				}
 			}
 		}
 	}
-	return true;
+	printf("adreno7: %s max RGB error %u, %u pixels over 1, %u mismatches\n",
+	    g7_draw_name(), peak, over_one, mismatches);
+	return !mismatches;
 }
 
 static bool
@@ -412,7 +519,7 @@ g7_draw_tile(volatile uint32_t *target)
 	hakios_cache_invalidate(g7_tile.memory, g7_tile.memory + g7_tile.size);
 	const volatile uint32_t *base = (const volatile uint32_t *)g7_tile.memory;
 	const volatile uint32_t *pixels = base + 1024;
-	if (!g7_source) {
+	if (!g7_source[0]) {
 		printf("adreno7: triangle top %#x left %#x right %#x center %#x\n",
 		    pixels[96 * G7_SIDE + 384], pixels[696 * G7_SIDE + 96],
 		    pixels[696 * G7_SIDE + 672], pixels[384 * G7_SIDE + 384]);
@@ -423,12 +530,11 @@ g7_draw_tile(volatile uint32_t *target)
 			return false;
 		}
 	}
-	bool valid = g7_source ? g7_texture_check(pixels) : g7_triangle_check(pixels);
+	bool valid = g7_source[0] ? g7_texture_check(pixels) : g7_triangle_check(pixels);
 	if (!valid || ring_at + 6 * G7_SIDE + 2 >= RING_WORDS) {
 		return false;
 	}
-	printf("adreno7: verified %s and guards\n", g7_source ?
-	    "672x448 texture, nearest samples" : "triangle coverage, RGB interpolation");
+	printf("adreno7: verified %s and guards\n", g7_draw_name());
 	/* Only the GPU writes the centred result. Copy whole rows because
 	 * the packed scanout stride need not be a valid 3D pitch. */
 	for (uint32_t y = 0; y < G7_SIDE; y++) {
