@@ -540,11 +540,11 @@ display_probe_bounded(void)
 static void
 gen7_fill(void)
 {
-	CHECK(!g7_layout(0, 100) && !g7_layout(32, 0) && !g7_layout(~0u, 32), "invalid image");
-	CHECK(!g7_layout(8192, 8192) && !g7_layout(8191, 16), "oversized image or packed row");
-	CHECK(!g7_layout(24, 9) && !g7_layout(24, 4), "partial row or missing band");
-	CHECK(g7_layout(32, 7) && g7_pitch == 128 && g7_rows == 7, "native pitch");
-	CHECK(g7_layout(24, 10) && g7_pitch == 192 && g7_rows == 5, "pack pairs of rows");
+	CHECK(!g7_layout(0, 100, false) && !g7_layout(32, 0, false) && !g7_layout(~0u, 32, false), "invalid image");
+	CHECK(!g7_layout(8192, 8192, false) && !g7_layout(8191, 16, false), "oversized image or packed row");
+	CHECK(!g7_layout(24, 9, false) && !g7_layout(24, 4, false), "partial row or missing band");
+	CHECK(g7_layout(32, 7, false) && g7_pitch == 128 && g7_rows == 7, "native pitch");
+	CHECK(g7_layout(24, 10, false) && g7_pitch == 192 && g7_rows == 5, "pack pairs of rows");
 	uint32_t image[240];
 	for (unsigned i = 0; i < 240; i++) {
 		image[i] = g7_colors[i < 48 ? 0 : i < 144 ? 1 : 2];
@@ -576,6 +576,76 @@ gen7_copy(void)
 	    "wait for memory writes and idle");
 	ring_at = RING_WORDS - 8;
 	CHECK(!g7_copy(4) && ring_at == RING_WORDS - 8, "wrapped one-shot ring");
+}
+
+/* Compare the integer pixel check against a floating-point reference
+ * on the host. A missing edge, swapped channels or a stray pixel in
+ * the black border must prevent presentation. */
+static void
+gen7_triangle(void)
+{
+	static uint32_t image[801 * 803];
+	CHECK(g7_layout(767, 800, true) && !g7_triangle_prepare(), "narrow panel");
+	CHECK(g7_layout(800, 767, true) && !g7_triangle_prepare(), "short panel");
+	CHECK(!allocations, "allocated a tile that cannot fit");
+	CHECK(!g7_layout(801, 803, false) && g7_layout(801, 803, true), "odd packed stride");
+	CHECK(g7_pitch == 801 * 4 && g7_rows == 803 && g7_triangle_prepare(), "native layout");
+	if (!g7_tile.memory) {
+		return;
+	}
+	CHECK(g7_left == 16 && g7_top == 17, "centred square");
+	uint32_t *tile = (uint32_t *)(g7_tile.memory + 4096);
+	unsigned covered = 0;
+	for (unsigned y = 0; y < 768; y++) {
+		for (unsigned x = 0; x < 768; x++) {
+			double v = (y + 0.5 - 48) / 672.0, u = (x + 0.5 - 384) / 672.0;
+			double r = 1 - v, g = v / 2 - u, b = v / 2 + u;
+			if (r > 0 && g > 0 && b > 0) {
+				uint32_t color = 0xff000000u | ((uint32_t)(255 * r + 0.5) << 16) |
+				    ((uint32_t)(255 * g + 0.5) << 8) | (uint32_t)(255 * b + 0.5);
+				tile[y * 768 + x] = image[(y + 17) * 801 + x + 16] = color;
+				covered++;
+			}
+		}
+	}
+	CHECK(covered == 225792 && g7_triangle_check(tile), "coverage and colour interpolation");
+	CHECK(g7_check_pixels(image), "centred packed frame");
+	image[801 * 803 - 1] = 1;
+	CHECK(!g7_check_pixels(image), "ignored final border pixel");
+	tile[49 * 768 + 383] = 0;
+	CHECK(!g7_triangle_check(tile), "missing first covered pixel");
+	CHECK(!g7_triangle_pixel(96, 696, 0xff090ee9), "swapped green and blue");
+	CHECK(!g7_triangle_pixel(384, 384, 0x007f4040), "missing opacity");
+}
+
+static void
+gen7_triangle_packets(void)
+{
+	static uint32_t packets[RING_WORDS];
+	core_ring.memory = (vm_offset_t)packets;
+	g7_triangle_state();
+	unsigned draws = 0, programs = 0;
+	for (unsigned i = 0; i < ring_at;) {
+		uint32_t header = packets[i++];
+		unsigned type = header >> 28, count = header & (type == 4 ? 127 : 16383);
+		CHECK((type == 4 || type == 7) && i + count <= ring_at, "malformed PM4 packet");
+		if (i + count > ring_at) {
+			return;
+		}
+		if (type == 4) {
+			unsigned regno = header >> 8 & 0x3ffff;
+			if (regno == 0xa81c && packets[i] == G7_VS) { programs |= 1; }
+			if (regno == 0xa983 && packets[i] == G7_FS) { programs |= 2; }
+			if (regno == 0x8825 && packets[i] == G7_MRT) { programs |= 4; }
+			if (regno == 0xa010 && packets[i] == G7_VBO) { programs |= 8; }
+		} else if (((header >> 16) & 127) == 0x38) {
+			CHECK(programs == 15 && count == 3 && packets[i] == 0xd84 &&
+			    packets[i + 1] == 1 && packets[i + 2] == 3, "one non-indexed triangle");
+			draws++;
+		}
+		i += count;
+	}
+	CHECK(draws == 1, "expected one draw");
 }
 
 static void
@@ -626,6 +696,7 @@ main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "gen7_fill", gen7_fill }, { "gen7_copy", gen7_copy },
+		{ "gen7_triangle", gen7_triangle }, { "gen7_triangle_packets", gen7_triangle_packets },
 		{ "gen7_quiesce", gen7_quiesce }, { "gen7_bad_ack", gen7_bad_ack },
 		{ "quiesce_second_stream", quiesce_second_stream }, { "map_fails_between_levels", map_fails_between_levels },
 		{ "unmap_makes_no_tables", unmap_makes_no_tables }, { "stale_stop_measures_ahb", stale_stop_measures_ahb },

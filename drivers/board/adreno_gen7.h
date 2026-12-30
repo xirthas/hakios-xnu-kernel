@@ -649,9 +649,6 @@ g7_pair(unsigned reg, uint64_t value)
 	wr(G7_R(reg + 1), value >> 32);
 }
 
-/* Solid fills have no horizontal variation. Group whole scanlines so the
- * 64-byte RB pitch can also describe tightly packed 32-bit boot surfaces.
- * No padding to strip, and the final scanline must fit too. */
 #define G7_IMAGE 0x18000000u
 #define G7_GUARD 64u
 static struct gpu_block g7_image;
@@ -661,12 +658,22 @@ static const uint32_t g7_colors[] = { 0xffe06020, 0xff20b870, 0xff2070e0 };
 extern void MiniIOMobileFramebufferPanel(uint32_t *width, uint32_t *height);
 
 static bool
-g7_layout(uint32_t width, uint32_t height)
+g7_layout(uint32_t width, uint32_t height, bool triangle)
 {
 	if (!width || !height || width > 8192 || height > 8192 ||
 	    width * height > 8 * 1024 * 1024) {
 		return false;
 	}
+	/* The 3D target has its own pitch. CP_MEMCPY can place its rows
+	 * directly in the native packed layout, even on odd-sized panels. */
+	if (triangle) {
+		g7_pitch = width * 4;
+		g7_rows = height;
+		return true;
+	}
+	/* Solid fills have no horizontal variation. Group whole scanlines so the
+	 * 64-byte RB pitch can also describe tightly packed 32-bit boot surfaces.
+	 * No padding to strip, and the final scanline must fit too. */
 	uint32_t pitch = width * 4;
 	while (pitch & 63) {
 		if (height & 1) {
@@ -683,26 +690,29 @@ g7_layout(uint32_t width, uint32_t height)
 	return true;
 }
 
+static bool g7_triangle_prepare(void);
+
 static bool
-g7_surface(void)
+g7_surface(bool triangle)
 {
 	uint32_t width, height;
 	MiniIOMobileFramebufferPanel(&width, &height);
-	if (!g7_layout(width, height) ||
+	if (!g7_layout(width, height, triangle) ||
 	    !block_new(&core_space, &g7_image, G7_IMAGE, g7_pitch * g7_rows + 2 * G7_GUARD, PTE_CORE)) {
 		printf("adreno7: cannot allocate image %ux%u\n", width, height);
 		return false;
 	}
 	/* block_new zeroes the image. Only the GPU writes the colours. */
-	printf("adreno7: panel %ux%u RB pitch %u rows %u\n", width, height, g7_pitch, g7_rows);
-	return true;
+	printf("adreno7: panel %ux%u %s pitch %u rows %u\n", width, height,
+	    triangle ? "packed" : "RB", g7_pitch, g7_rows);
+	return !triangle || g7_triangle_prepare();
 }
 
 /* No IFPC or context switching here. The restore list still needs its
  * four-word lock/header and the terminating dynamic counter triplet. */
 #define G7_RESTORE (CORE_SCRATCH_ADDRESS + 4096)
 static bool
-g7_prepare(bool draw)
+g7_prepare(uint32_t test)
 {
 	uint64_t bytes = 0;
 	const uint8_t *fw = image_file("fw", "a730_sqe.fw", &bytes);
@@ -722,7 +732,7 @@ g7_prepare(bool draw)
 	restore[5] = 0x500;
 	restore[6] = 1;
 	to_memory(core_scratch.memory, core_scratch.size);
-	return (!draw || g7_surface()) && g7_context(&core_space, 2, 0);
+	return (test < 5 || g7_surface(test == 7)) && g7_context(&core_space, 2, 0);
 }
 
 /* No timestamp packet before the authenticated transition. Drain both
@@ -751,6 +761,55 @@ g7_drain(const char *phase)
 	return !space_faulted(&core_space);
 }
 
+static bool
+g7_finish(volatile uint32_t *target, const char *phase)
+{
+	/* A fence in the uncached target proves the clean reached memory
+	 * before CPU readback, independently of ring progress. */
+	ring_command(CP_EVENT_WRITE, 1);
+	ring(33); /* CCU_CLEAN_COLOR */
+	ring_command(CP_EVENT_WRITE, 4);
+	ring(49 | (1u << 27)); /* CACHE_CLEAN with a 32-bit completion write */
+	ring(CORE_TARGET_ADDRESS + 64);
+	ring(0);
+	ring(0x7b117);
+	ring_command(CP_WAIT_FOR_IDLE, 0);
+	if (!g7_drain(phase)) {
+		return false;
+	}
+	for (unsigned i = 0; i < 1000 && target[16] != 0x7b117; i++) {
+		spin_us(10);
+	}
+	hakios_barrier();
+	if (target[16] != 0x7b117) {
+		printf("adreno7: %s missing fence, read %#x\n", phase, target[16]);
+		return false;
+	}
+	return true;
+}
+
+/* Shared by the packed frame copy and the triangle's per-row copies.
+ * Only fixed kernel-owned IOVAs are submitted, never an address from a boot arg. */
+static void
+g7_memcpy(uint32_t src, uint32_t dst, uint32_t words)
+{
+	ring_command(0x75, 5); /* CP_MEMCPY */
+	ring(words);
+	ring(src);
+	ring(0);
+	ring(dst);
+	ring(0);
+}
+
+static void
+g7_wait_writes(void)
+{
+	ring_command(0x12, 0); /* CP_WAIT_MEM_WRITES */
+	ring_command(CP_WAIT_FOR_IDLE, 0);
+}
+
+#include "adreno_gen7_triangle.h"
+
 /* A7xx uses different SP, TPL1, CCU and event encodings from the A6xx
  * blitter. See Freedreno a6xx.xml and Turnip r2d_setup_common. */
 static void
@@ -769,6 +828,9 @@ g7_fill(uint32_t top, uint32_t end, uint32_t color)
 static bool
 g7_check_pixels(const volatile uint32_t *pixels)
 {
+	if (g7_tile.memory) {
+		return g7_triangle_frame(pixels);
+	}
 	uint32_t at = 0;
 	for (unsigned band = 0; band < 3; band++) {
 		uint32_t end = ((band + 1) * g7_rows / 3) * (g7_pitch / 4);
@@ -802,29 +864,20 @@ g7_draw(volatile uint32_t *target)
 	for (unsigned i = 0; i < 3; i++) {
 		g7_fill(i * g7_rows / 3, (i + 1) * g7_rows / 3, g7_colors[i]);
 	}
-	/* A fence in the uncached target proves the clean reached memory
-	 * before CPU readback, independently of ring progress. */
-	ring_command(CP_EVENT_WRITE, 1);
-	ring(33); /* CCU_CLEAN_COLOR */
-	ring_command(CP_EVENT_WRITE, 4);
-	ring(49 | (1u << 27)); /* CACHE_CLEAN with a 32-bit completion write */
-	ring(CORE_TARGET_ADDRESS + 64);
-	ring(0);
-	ring(0x7b117);
-	ring_command(CP_WAIT_FOR_IDLE, 0);
-	if (!g7_drain("CP_BLIT")) {
-		return false;
-	}
-	for (unsigned i = 0; i < 1000 && target[16] != 0x7b117; i++) {
-		spin_us(10);
-	}
-	hakios_barrier();
+	return g7_finish(target, "CP_BLIT");
+}
+
+static bool
+g7_verify_frame(volatile uint32_t *target)
+{
 	hakios_cache_invalidate(g7_image.memory, g7_image.memory + g7_image.size);
 	const volatile uint32_t *base = (const volatile uint32_t *)g7_image.memory;
 	uint32_t words = g7_pitch * g7_rows / 4;
-	printf("adreno7: fence %#x samples %#x/%#x/%#x\n", target[16],
-	    base[G7_GUARD / 4], base[G7_GUARD / 4 + words / 2], base[G7_GUARD / 4 + words - 1]);
-	if (target[16] != 0x7b117 || !g7_check_pixels(base + G7_GUARD / 4)) {
+	if (!g7_tile.memory) {
+		printf("adreno7: fence %#x samples %#x/%#x/%#x\n", target[16],
+		    base[G7_GUARD / 4], base[G7_GUARD / 4 + words / 2], base[G7_GUARD / 4 + words - 1]);
+	}
+	if (!g7_check_pixels(base + G7_GUARD / 4)) {
 		return false;
 	}
 	for (unsigned i = 0; i < G7_GUARD / 4; i++) {
@@ -833,7 +886,7 @@ g7_draw(volatile uint32_t *target)
 			return false;
 		}
 	}
-	printf("adreno7: CP_BLIT verified %u pixels and guards\n", words);
+	printf("adreno7: %s verified %u pixels and guards\n", g7_tile.memory ? "triangle" : "CP_BLIT", words);
 	return true;
 }
 
@@ -853,22 +906,17 @@ g7_copy(uint32_t bytes)
 	}
 	for (uint32_t offset = 0; offset < bytes; offset += G7_COPY_BYTES) {
 		uint32_t left = bytes - offset;
-		ring_command(0x75, 5); /* CP_MEMCPY, count in dwords, source then destination */
-		ring((left < G7_COPY_BYTES ? left : G7_COPY_BYTES) / 4);
-		ring(G7_IMAGE + G7_GUARD + offset);
-		ring(0);
-		ring(G7_SCANOUT + offset);
-		ring(0);
+		g7_memcpy(G7_IMAGE + G7_GUARD + offset, G7_SCANOUT + offset,
+		    (left < G7_COPY_BYTES ? left : G7_COPY_BYTES) / 4);
 	}
-	ring_command(0x12, 0); /* CP_WAIT_MEM_WRITES */
-	ring_command(CP_WAIT_FOR_IDLE, 0);
+	g7_wait_writes();
 	return true;
 }
 
 static bool
 g7_present(void)
 {
-	/* Only add the scanout mapping after the private blit and its guards
+	/* Only add the scanout mapping after the private frame and its guards
 	 * passed. The display controller keeps scanning the boot address. */
 	uint32_t bytes = g7_pitch * g7_rows;
 	uint64_t phys;
@@ -1001,13 +1049,17 @@ g7_command(const struct hakios_gen7 *p, bool draw)
 			return false;
 		}
 	}
-	return !draw || g7_draw(target);
+	if (!draw) {
+		return true;
+	}
+	bool rendered = g7_tile.memory ? g7_triangle_draw(target) : g7_draw(target);
+	return rendered && g7_verify_frame(target);
 }
 
 static void
 gen7_probe(const struct hakios_gen7 *p, uint32_t test)
 {
-	if (p->chip_id != 0x07030002 || test > 6 || g7_gmu) {
+	if (p->chip_id != 0x07030002 || test > 7 || g7_gmu) {
 		return;
 	}
 	printf("adreno7: chip %#x test %u\n", p->chip_id, test);
@@ -1035,7 +1087,7 @@ gen7_probe(const struct hakios_gen7 *p, uint32_t test)
 	if (test >= 2) {
 		bool ok = g7_boot(p);
 		if (ok && test >= 4) {
-			ok = g7_prepare(test >= 5);
+			ok = g7_prepare(test);
 		}
 		if (ok && test >= 3) {
 			ok = g7_power(p);
