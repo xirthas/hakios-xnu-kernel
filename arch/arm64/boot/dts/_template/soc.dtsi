@@ -170,6 +170,27 @@
 		tsens = <0x0c265000>;           // optional: the TSENS controller with the GPU's sensors, read once a minute
 	};
 
+	// Optional diagnostic for Gen7.4.0 with Lucid OLE GPUCC. Use instead
+	// of the A660 node. Replace all zeros from this device's live tree.
+	// Only enable after checking the loader also reserves the ZAP pages.
+	gen7 {
+		gpu = <0>;       // kgsl_3d0_reg_memory
+		gmu = <0>;       // gmu
+		gpucc = <0>;     // GPU clock controller
+		cx-misc = <0>;   // cx_misc
+		rscc = <0>;      // rscc
+		smmu = <0>;      // kgsl-smmu
+		pdc = <0>;       // gmu_pdc
+		chip-id = <0x07030002>;
+		actlr = <0>;     // qcom,actlr value for the GPU and GMU streams
+		zap-base = <0>;  // zap-shader memory-region (physical, no-map)
+		zap-size = <0>;  // bytes
+		min-khz = <0>;   // lowest nonzero qcom,gpu-freq divided by 1000
+		gfx-level = <0>; // qcom,level at that frequency
+		cx-level = <0>;  // qcom,cx-level at that frequency
+		bus-kbps = <0>;  // qcom,bus-table-ddr entry at qcom,bus-freq
+	};
+
 	// Temperature, for a board's thermal { }.
 	thermal {
 		tsens = <0x0c263000 0x0c265000>; // the TSENS controllers (at most eight), reg "tsens_tm_physical"

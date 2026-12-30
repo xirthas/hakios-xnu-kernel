@@ -593,6 +593,27 @@ class Check(Sandbox):
         self.board('"adsp", "slpi"', '"slpi"')
         self.assertIn('slpi requires adsp', self.problems())
 
+    def test_gen7_requires_active_tcs_and_reserved_page(self):
+        blocks = ''.join(f'\t\t{boards.boardfile.name_of(k)} = <{i * 0x100000:#x}>;\n'
+                         for i, k in enumerate(boards.GEN7_BLOCKS, 1))
+        profile = "\tgen7 {\n" + blocks + """		chip-id = <0x07030002>;
+		actlr = <1>;
+		zap-base = <0x90000000>;
+		zap-size = <4096>;
+		min-khz = <200000>;
+		gfx-level = <64>;
+		cx-level = <64>;
+		bus-kbps = <1000000>;
+	};
+"""
+        self.soc('\tthermal {', profile + '\tthermal {')
+        self.assertIn('active first TCS', self.problems())
+        rpmh = GPU_SOC[GPU_SOC.index('\trpmh {'):].replace('\trpmh {', '\trpmh {\n\t\ttcs-counts = <2 3 3 1 0>;')
+        self.soc('\tthermal {', rpmh + '\tthermal {')
+        self.assertEqual(self.problems(), '')
+        self.soc('0x90000000', '0x90000001')
+        self.assertIn('ZAP reservation', self.problems())
+
     def test_a_gpu_is_described_in_full(self):
         path = self.dir / 'devices/phone/board.dts'
         plain = path.read_text()

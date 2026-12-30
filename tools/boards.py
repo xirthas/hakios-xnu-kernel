@@ -86,8 +86,8 @@ CPUFREQ_EXTENT = {'epss': 0x324, 'osm': 0x924}
 
 # Cold-start profile for Gen7.4.0 with Lucid OLE GPUCC. A separate node
 # keeps the A660 probe and its different clock/firmware layout out of this path.
-GEN7_FIELDS = ('gpu', 'gmu', 'gpucc', 'cx_misc', 'rscc', 'smmu', 'pdc', 'chip_id',
-               'actlr', 'zap_base', 'zap_size', 'min_khz', 'gfx_level', 'cx_level', 'bus_kbps')
+GEN7_BLOCKS = ('gpu', 'gmu', 'gpucc', 'cx_misc', 'rscc', 'smmu', 'pdc')
+GEN7_FIELDS = GEN7_BLOCKS + ('chip_id', 'actlr', 'zap_base', 'zap_size', 'min_khz', 'gfx_level', 'cx_level', 'bus_kbps')
 SOC_SCHEMA = {
     'gen7': {key: (int, True) for key in GEN7_FIELDS},
     '': {'name': (str, True), 'description': (str, True)},
@@ -633,9 +633,12 @@ def load_soc(path, problems):
     check_file(path, data, SOC_SCHEMA, problems)
     profile = data.get('gen7')
     if isinstance(profile, dict) and all(isinstance(profile.get(k), int) for k in GEN7_FIELDS):
-        if (not data.get('rpmh') or not data.get('clocks') or
-                any(not profile[k] for k in GEN7_FIELDS) or
-                any(profile[k] & 4095 for k in (*GEN7_FIELDS[:7], 'zap_base', 'zap_size')) or
+        rpmh = data.get('rpmh')
+        counts = rpmh.get('tcs_counts') if isinstance(rpmh, dict) else None
+        if not isinstance(counts, list) or not counts or not counts[0]:
+            problems.add(f'{shown(path)} [gen7]', 'requires rpmh with an active first TCS')
+        if (not data.get('clocks') or any(profile[k] <= 0 for k in GEN7_FIELDS) or
+                any(profile[k] & 4095 for k in (*GEN7_BLOCKS, 'zap_base', 'zap_size')) or
                 profile['zap_size'] < 4096 or profile['zap_base'] + profile['zap_size'] > 1 << 32 or
                 profile['chip_id'] != 0x07030002):
             problems.add(f'{shown(path)} [gen7]', 'expected A730v3, clocks, rpmh, page-aligned blocks and ZAP reservation')
