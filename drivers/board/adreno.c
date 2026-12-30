@@ -4623,7 +4623,8 @@ hakios_adreno_init(void)
 	const struct hakios_board *board = hakios_board();
 	/* adreno7=N selects a cold A730v3 probe (1 clocks, 2 GMU and HFI,
 	 * 3 GX power, 4 authenticated ZAP and two CP memory writes, 5 offscreen solid fills,
-	 * 6 display the fills, 7 draw and display a shaded triangle), then stops DMA. */
+	 * 6 display the fills, 7 draw and display a shaded triangle, 8 sample a BGRA8 texture
+	 * on a rectangle from /gpu/texture.bgra), then stops DMA. */
 	uint32_t test = 0;
 	if (board && board->gen7.chip_id && PE_parse_boot_argn("adreno7", &test, sizeof(test)) && test) {
 		gen7_probe(&board->gen7, test);

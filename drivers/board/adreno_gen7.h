@@ -658,7 +658,7 @@ static const uint32_t g7_colors[] = { 0xffe06020, 0xff20b870, 0xff2070e0 };
 extern void MiniIOMobileFramebufferPanel(uint32_t *width, uint32_t *height);
 
 static bool
-g7_layout(uint32_t width, uint32_t height, bool triangle)
+g7_layout(uint32_t width, uint32_t height, bool draw_3d)
 {
 	if (!width || !height || width > 8192 || height > 8192 ||
 	    width * height > 8 * 1024 * 1024) {
@@ -666,7 +666,7 @@ g7_layout(uint32_t width, uint32_t height, bool triangle)
 	}
 	/* The 3D target has its own pitch. CP_MEMCPY can place its rows
 	 * directly in the native packed layout, even on odd-sized panels. */
-	if (triangle) {
+	if (draw_3d) {
 		g7_pitch = width * 4;
 		g7_rows = height;
 		return true;
@@ -690,22 +690,23 @@ g7_layout(uint32_t width, uint32_t height, bool triangle)
 	return true;
 }
 
-static bool g7_triangle_prepare(void);
+static bool g7_draw_prepare(bool textured);
 
 static bool
-g7_surface(bool triangle)
+g7_surface(uint32_t test)
 {
+	bool draw_3d = test >= 7;
 	uint32_t width, height;
 	MiniIOMobileFramebufferPanel(&width, &height);
-	if (!g7_layout(width, height, triangle) ||
+	if (!g7_layout(width, height, draw_3d) ||
 	    !block_new(&core_space, &g7_image, G7_IMAGE, g7_pitch * g7_rows + 2 * G7_GUARD, PTE_CORE)) {
 		printf("adreno7: cannot allocate image %ux%u\n", width, height);
 		return false;
 	}
 	/* block_new zeroes the image. Only the GPU writes the colours. */
 	printf("adreno7: panel %ux%u %s pitch %u rows %u\n", width, height,
-	    triangle ? "packed" : "RB", g7_pitch, g7_rows);
-	return !triangle || g7_triangle_prepare();
+	    draw_3d ? "packed" : "RB", g7_pitch, g7_rows);
+	return !draw_3d || g7_draw_prepare(test == 8);
 }
 
 /* No IFPC or context switching here. The restore list still needs its
@@ -732,7 +733,7 @@ g7_prepare(uint32_t test)
 	restore[5] = 0x500;
 	restore[6] = 1;
 	to_memory(core_scratch.memory, core_scratch.size);
-	return (test < 5 || g7_surface(test == 7)) && g7_context(&core_space, 2, 0);
+	return (test < 5 || g7_surface(test)) && g7_context(&core_space, 2, 0);
 }
 
 /* No timestamp packet before the authenticated transition. Drain both
@@ -788,7 +789,7 @@ g7_finish(volatile uint32_t *target, const char *phase)
 	return true;
 }
 
-/* Shared by the packed frame copy and the triangle's per-row copies.
+/* Shared by the packed frame copy and the 3D target's per-row copies.
  * Only fixed kernel-owned IOVAs are submitted, never an address from a boot arg. */
 static void
 g7_memcpy(uint32_t src, uint32_t dst, uint32_t words)
@@ -808,7 +809,7 @@ g7_wait_writes(void)
 	ring_command(CP_WAIT_FOR_IDLE, 0);
 }
 
-#include "adreno_gen7_triangle.h"
+#include "adreno_gen7_draw.h"
 
 /* A7xx uses different SP, TPL1, CCU and event encodings from the A6xx
  * blitter. See Freedreno a6xx.xml and Turnip r2d_setup_common. */
@@ -829,7 +830,7 @@ static bool
 g7_check_pixels(const volatile uint32_t *pixels)
 {
 	if (g7_tile.memory) {
-		return g7_triangle_frame(pixels);
+		return g7_draw_frame(pixels);
 	}
 	uint32_t at = 0;
 	for (unsigned band = 0; band < 3; band++) {
@@ -886,7 +887,7 @@ g7_verify_frame(volatile uint32_t *target)
 			return false;
 		}
 	}
-	printf("adreno7: %s verified %u pixels and guards\n", g7_tile.memory ? "triangle" : "CP_BLIT", words);
+	printf("adreno7: %s verified %u pixels and guards\n", g7_tile.memory ? g7_draw_name() : "CP_BLIT", words);
 	return true;
 }
 
@@ -1052,14 +1053,14 @@ g7_command(const struct hakios_gen7 *p, bool draw)
 	if (!draw) {
 		return true;
 	}
-	bool rendered = g7_tile.memory ? g7_triangle_draw(target) : g7_draw(target);
+	bool rendered = g7_tile.memory ? g7_draw_tile(target) : g7_draw(target);
 	return rendered && g7_verify_frame(target);
 }
 
 static void
 gen7_probe(const struct hakios_gen7 *p, uint32_t test)
 {
-	if (p->chip_id != 0x07030002 || test > 7 || g7_gmu) {
+	if (p->chip_id != 0x07030002 || test > 8 || g7_gmu) {
 		return;
 	}
 	printf("adreno7: chip %#x test %u\n", p->chip_id, test);

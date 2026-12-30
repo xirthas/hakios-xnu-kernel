@@ -585,11 +585,11 @@ static void
 gen7_triangle(void)
 {
 	static uint32_t image[801 * 803];
-	CHECK(g7_layout(767, 800, true) && !g7_triangle_prepare(), "narrow panel");
-	CHECK(g7_layout(800, 767, true) && !g7_triangle_prepare(), "short panel");
+	CHECK(g7_layout(767, 800, true) && !g7_draw_prepare(false), "narrow panel");
+	CHECK(g7_layout(800, 767, true) && !g7_draw_prepare(false), "short panel");
 	CHECK(!allocations, "allocated a tile that cannot fit");
 	CHECK(!g7_layout(801, 803, false) && g7_layout(801, 803, true), "odd packed stride");
-	CHECK(g7_pitch == 801 * 4 && g7_rows == 803 && g7_triangle_prepare(), "native layout");
+	CHECK(g7_pitch == 801 * 4 && g7_rows == 803 && g7_draw_prepare(false), "native layout");
 	if (!g7_tile.memory) {
 		return;
 	}
@@ -619,12 +619,13 @@ gen7_triangle(void)
 }
 
 static void
-gen7_triangle_packets(void)
+gen7_draw_packets(bool textured)
 {
 	static uint32_t packets[RING_WORDS];
 	core_ring.memory = (vm_offset_t)packets;
-	g7_triangle_state();
+	g7_draw_state();
 	unsigned draws = 0, programs = 0;
+	bool bound = false, sampler = false;
 	for (unsigned i = 0; i < ring_at;) {
 		uint32_t header = packets[i++];
 		unsigned type = header >> 28, count = header & (type == 4 ? 127 : 16383);
@@ -638,14 +639,72 @@ gen7_triangle_packets(void)
 			if (regno == 0xa983 && packets[i] == G7_FS) { programs |= 2; }
 			if (regno == 0x8825 && packets[i] == G7_MRT) { programs |= 4; }
 			if (regno == 0xa010 && packets[i] == G7_VBO) { programs |= 8; }
+			if (regno == 0xab0a && packets[i] == (G7_DESC | 3)) { bound = true; }
+			if (regno == 0xab04 && packets[i] == 0x103) { sampler = true; }
 		} else if (((header >> 16) & 127) == 0x38) {
-			CHECK(programs == 15 && count == 3 && packets[i] == 0xd84 &&
-			    packets[i + 1] == 1 && packets[i + 2] == 3, "one non-indexed triangle");
+			CHECK(bound == textured && sampler == textured, "descriptor binding and sampler");
+			CHECK(programs == 15 && count == 3 && packets[i] == (textured ? 0xd86 : 0xd84) &&
+			    packets[i + 1] == 1 && packets[i + 2] == (textured ? 4 : 3), "primitive and vertex count");
 			draws++;
 		}
 		i += count;
 	}
 	CHECK(draws == 1, "expected one draw");
+}
+
+static void
+gen7_triangle_packets(void)
+{
+	gen7_draw_packets(false);
+}
+
+static void
+gen7_texture(void)
+{
+	static uint32_t source[64][96];
+	static uint32_t tile[768][768];
+	CHECK(!g7_texture_prepare(NULL), "accepted missing file");
+	image_data = (const uint8_t *)source;
+	image_size = sizeof(source) - 1;
+	CHECK(!g7_texture_prepare(NULL), "accepted short file");
+	image_size += 2;
+	CHECK(!g7_texture_prepare(NULL), "accepted oversized file");
+	image_size = sizeof(source);
+	CHECK(!g7_texture_prepare(NULL) && !allocations, "accepted blank file");
+	/* Write a distinct colour per texel and expand by replication.
+	 * This reference does not use the GPU's padded row pitch. */
+	for (unsigned y = 0; y < 64; y++) {
+		for (unsigned x = 0; x < 96; x++) {
+			source[y][x] = 0xff000055 | (x << 16) | (y << 8);
+			for (unsigned j = 0; j < 7; j++) {
+				for (unsigned i = 0; i < 7; i++) {
+					tile[160 + y * 7 + j][48 + x * 7 + i] = source[y][x];
+				}
+			}
+		}
+	}
+	bool ready = g7_layout(801, 803, true) && g7_draw_prepare(true);
+	CHECK(ready, "texture upload failed");
+	if (!ready) {
+		return;
+	}
+	const uint32_t *desc = (const uint32_t *)(g7_program.memory + G7_DESC - G7_SHADER);
+	CHECK(desc[1] == 0x200060 && desc[2] == 0x20010002 && desc[4] == G7_TEXTURE &&
+	    desc[16] == 0x920, "texture dimensions, pitch, address and nearest sampler");
+	for (unsigned y = 0; y < 64; y++) {
+		const uint32_t *row = (const uint32_t *)(g7_texture.memory + y * 512);
+		CHECK(!memcmp(row, source[y], 384) && !row[96] && !row[127], "padded row %u", y);
+	}
+	CHECK(g7_texture_check(&tile[0][0]), "valid 7x texture rejected");
+	tile[384][384] = 0;
+	CHECK(!g7_texture_check(&tile[0][0]), "missed hole at primitive boundary");
+	tile[384][384] = source[32][48];
+	tile[607][719] = source[63][94];
+	CHECK(!g7_texture_check(&tile[0][0]), "missed incorrect last texel");
+	tile[607][719] = source[63][95];
+	tile[608][719] = source[63][95];
+	CHECK(!g7_texture_check(&tile[0][0]), "missed write outside the rectangle");
+	gen7_draw_packets(true);
 }
 
 static void
@@ -697,6 +756,7 @@ main(int argc, char **argv)
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "gen7_fill", gen7_fill }, { "gen7_copy", gen7_copy },
 		{ "gen7_triangle", gen7_triangle }, { "gen7_triangle_packets", gen7_triangle_packets },
+		{ "gen7_texture", gen7_texture },
 		{ "gen7_quiesce", gen7_quiesce }, { "gen7_bad_ack", gen7_bad_ack },
 		{ "quiesce_second_stream", quiesce_second_stream }, { "map_fails_between_levels", map_fails_between_levels },
 		{ "unmap_makes_no_tables", unmap_makes_no_tables }, { "stale_stop_measures_ahb", stale_stop_measures_ahb },
