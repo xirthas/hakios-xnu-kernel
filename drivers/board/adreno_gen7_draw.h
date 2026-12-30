@@ -16,7 +16,7 @@
 #define G7_MRT (G7_TILE + 4096)
 #define G7_TILE_BYTES (G7_SIDE * G7_SIDE * 4)
 
-static struct gpu_block g7_program, g7_tile;
+static struct gpu_block g7_program, g7_tile, g7_spare;
 static uint32_t g7_left, g7_top;
 
 /* The texture is independent of panel geometry. A separate read-only
@@ -28,6 +28,10 @@ static uint32_t g7_left, g7_top;
 #define G7_TEX_H 64u
 #define G7_TEX_PITCH 512u
 #define G7_SCALE 7u
+#define G7_WIDTH (G7_SCALE * G7_TEX_W)
+#define G7_HEIGHT (G7_SCALE * G7_TEX_H)
+#define G7_X ((G7_SIDE - G7_WIDTH) / 2)
+#define G7_Y ((G7_SIDE - G7_HEIGHT) / 2)
 #define G7_LAYER_BYTES (G7_TEX_PITCH * G7_TEX_H)
 #define G7_DESC_BYTES 128u
 static struct gpu_block g7_texture[2];
@@ -159,13 +163,19 @@ g7_draw_prepare(uint32_t test)
 	    !block_new(&core_space, &g7_tile, G7_TILE, G7_TILE_BYTES + 8192, PTE_CORE)) {
 		return false;
 	}
+	/* Two disjoint, guarded render targets. Only the completed front
+	 * buffer is ever a source for the copy into the boot framebuffer. */
+	if (test == 11 && !block_new(&core_space, &g7_spare, G7_TILE + g7_tile.size,
+	    G7_TILE_BYTES + 8192, PTE_CORE)) {
+		return false;
+	}
 	g7_left = (width - G7_SIDE) / 2;
 	g7_top = (height - G7_SIDE) / 2;
 	uint8_t *program = (uint8_t *)g7_program.memory;
 	memcpy(program, vs, sizeof(vs));
 	if (test >= 8) {
 		g7_linear = test >= 9;
-		if (!g7_texture_prepare(program, 0) || (test == 10 && !g7_texture_prepare(program, 1))) {
+		if (!g7_texture_prepare(program, 0) || (test >= 10 && !g7_texture_prepare(program, 1))) {
 			return false;
 		}
 		memcpy(program + (G7_FS - G7_SHADER), sample_fs, sizeof(sample_fs));
@@ -178,8 +188,17 @@ g7_draw_prepare(uint32_t test)
 	return true;
 }
 
+/* Integer viewport offsets in [256, 1024), as exact IEEE 754
+ * singles. Neither the kernel nor the caller needs floating point. */
+static uint32_t
+g7_offset(unsigned value)
+{
+	return value < 512 ? 0x43800000 + ((value - 256) << 15) :
+	       0x44000000 + ((value - 512) << 14);
+}
+
 static void
-g7_draw_state(void)
+g7_draw_state(uint32_t mrt, unsigned right, unsigned up)
 {
 	const bool textured = g7_source[0] != NULL;
 	const uint32_t count = textured ? 4 : 3;
@@ -238,7 +257,7 @@ g7_draw_state(void)
 	ring_register(0x8822, FORMAT_8888 | (1u << 13));
 	ring_register(0x8823, G7_SIDE * 4 / 64);
 	ring_register(0x8824, G7_TILE_BYTES / 64);
-	ring_register(0x8825, G7_MRT);
+	ring_register(0x8825, mrt);
 	ring_register(0x8826, 0);
 	ring_register(0xa996, FORMAT_8888);
 	ring_register(0x8102, FORMAT_8888);
@@ -359,11 +378,18 @@ g7_draw_state(void)
 	ring_register(0x9307, 3);
 	/* Keep MRT0 live across both draws. With premultiplied inputs the
 	 * blend unit uses ONE and ONE_MINUS_SRC_ALPHA for RGB and alpha.
-	 * Only the descriptor pair and blend state change for draw two. */
+	 * The moving overlay is clipped to the opaque base. Redrawing the
+	 * whole base each frame also removes the old silhouette. */
 	unsigned layers = g7_source[1] ? 2 : 1;
 	for (unsigned layer = 0; layer < layers; layer++) {
 		if (layer) {
 			ring_command(CP_WAIT_FOR_IDLE, 0);
+			if (right || up) {
+				ring_register(0x8010, g7_offset(G7_SIDE / 2 + right));
+				ring_register(0x8012, g7_offset(G7_SIDE / 2 - up));
+				ring_register(0x80f0, (G7_Y << 16) | G7_X);
+				ring_register(0x80f1, ((G7_Y + G7_HEIGHT - 1) << 16) | (G7_X + G7_WIDTH - 1));
+			}
 			ring_register(0xa989, 0x101); /* SP_BLEND_CNTL */
 			ring_register(0x8865, 0xffff0101); /* RB_BLEND_CNTL */
 			ring_register(0x8820, 0x783); /* MRT0 RGBA writes and blending */
@@ -454,28 +480,26 @@ g7_over(uint32_t src, uint32_t dst)
 	return result;
 }
 
-/* Compare every pixel against the packed files, independently of GPU
+/* Compare samples against the packed files, independently of GPU
  * pitch. Only filtered RGB components can incur rounding error. */
 static bool
-g7_texture_check(const volatile uint32_t *pixels)
+g7_texture_check(const volatile uint32_t *pixels, unsigned right, unsigned up, unsigned step_size)
 {
-	const uint32_t left = (G7_SIDE - G7_SCALE * G7_TEX_W) / 2;
-	const uint32_t top = (G7_SIDE - G7_SCALE * G7_TEX_H) / 2;
 	unsigned peak = 0, over_one = 0, mismatches = 0;
-	for (uint32_t y = 0; y < G7_SIDE; y++) {
-		for (uint32_t x = 0; x < G7_SIDE; x++) {
-			uint32_t u = x - left, v = y - top;
+	for (uint32_t y = 0; y < G7_SIDE; y += step_size) {
+		for (uint32_t x = 0; x < G7_SIDE; x += step_size) {
+			uint32_t u = x - G7_X, v = y - G7_Y;
 			uint32_t want = 0, got = pixels[y * G7_SIDE + x];
 			unsigned limit = 0;
-			if (u < G7_TEX_W * G7_SCALE && v < G7_TEX_H * G7_SCALE) {
+			if (u < G7_WIDTH && v < G7_HEIGHT) {
 				if (g7_linear) {
 					want = g7_bilinear(g7_source[0], u, v);
 					/* The interpolated UV and filter weights have finite
 					 * precision. Allow two RGB levels on filtered pixels
 					 * only. Alpha, the border and nearest stay exact. */
 					limit = 2;
-					if (g7_source[1]) {
-						want = g7_over(g7_bilinear(g7_source[1], u, v), want);
+					if (g7_source[1] && u >= right && v + up < G7_HEIGHT) {
+						want = g7_over(g7_bilinear(g7_source[1], u - right, v + up), want);
 					}
 				} else {
 					unsigned texel = (v / G7_SCALE) * G7_TEX_W + u / G7_SCALE;
@@ -504,15 +528,30 @@ g7_texture_check(const volatile uint32_t *pixels)
 			}
 		}
 	}
-	printf("adreno7: %s max RGB error %u, %u pixels over 1, %u mismatches\n",
-	    g7_draw_name(), peak, over_one, mismatches);
+	if (step_size == 1 || mismatches) {
+		printf("adreno7: %s max RGB error %u, %u pixels over 1, %u mismatches\n",
+		    g7_draw_name(), peak, over_one, mismatches);
+	}
 	return !mismatches;
+}
+
+static bool
+g7_guards(const volatile uint32_t *pixels)
+{
+	const volatile uint32_t *base = pixels - 1024;
+	for (unsigned i = 0; i < 1024; i++) {
+		if (base[i] || pixels[G7_SIDE * G7_SIDE + i]) {
+			printf("adreno7: render target guard overwritten\n");
+			return false;
+		}
+	}
+	return true;
 }
 
 static bool
 g7_draw_tile(volatile uint32_t *target)
 {
-	g7_draw_state();
+	g7_draw_state(G7_MRT, 0, 0);
 	if (!g7_finish(target, "CP_DRAW_INDX_OFFSET")) {
 		return false;
 	}
@@ -524,13 +563,10 @@ g7_draw_tile(volatile uint32_t *target)
 		    pixels[96 * G7_SIDE + 384], pixels[696 * G7_SIDE + 96],
 		    pixels[696 * G7_SIDE + 672], pixels[384 * G7_SIDE + 384]);
 	}
-	for (unsigned i = 0; i < 1024; i++) {
-		if (base[i] || pixels[G7_SIDE * G7_SIDE + i]) {
-			printf("adreno7: render target guard overwritten\n");
-			return false;
-		}
+	if (!g7_guards(pixels)) {
+		return false;
 	}
-	bool valid = g7_source[0] ? g7_texture_check(pixels) : g7_triangle_check(pixels);
+	bool valid = g7_source[0] ? g7_texture_check(pixels, 0, 0, 1) : g7_triangle_check(pixels);
 	if (!valid || ring_at + 6 * G7_SIDE + 2 >= RING_WORDS) {
 		return false;
 	}
@@ -563,4 +599,142 @@ g7_draw_frame(const volatile uint32_t *pixels)
 		}
 	}
 	return true;
+}
+
+/* Move the entire foreground along a shallow arc, out and back in
+ * 120 frames. The default run ends on the right. */
+#define G7_FRAMES 420u
+static void
+g7_motion(unsigned frame, unsigned *right, unsigned *up)
+{
+	unsigned t = frame % 120;
+	if (t > 60) {
+		t = 120 - t;
+	}
+	*right = 4 * t;
+	/* Rounded parabola with a 40-pixel rise, leaving a margin at the top. */
+	*up = (2 * t * (60 - t) + 22) / 45;
+}
+
+/* Leave scanout at the firmware address. Only the rectangle changes.
+ * Build these packets while the panel is still reading the old frame.
+ * The preceding drain means the full ring is available, even on wrap. */
+static void
+g7_copy_rectangle(uint32_t mrt)
+{
+	_Static_assert(G7_HEIGHT * 6 + 2 < RING_WORDS, "rectangle submission must fit");
+	for (unsigned y = 0; y < G7_HEIGHT; y++) {
+		g7_memcpy(mrt + ((G7_Y + y) * G7_SIDE + G7_X) * 4,
+		    G7_SCANOUT + (g7_top + G7_Y + y) * g7_pitch + (g7_left + G7_X) * 4, G7_WIDTH);
+	}
+	g7_wait_writes();
+}
+
+/* The command-mode line counter rests at 1 between readouts. Catch the
+ * first lines after the rectangle, with a bounded wait even if TE stops.
+ * No timing or display controller registers are changed by the loop. */
+static bool
+g7_scan_window(uint32_t *frame, uint32_t previous)
+{
+	uint64_t end = now_us() + 100000;
+	unsigned after = g7_top + G7_Y + G7_HEIGHT;
+	do {
+		uint32_t line;
+		if (!hakios_display_scan(frame, &line)) {
+			break;
+		}
+		if (*frame != previous && line > after && line <= after + 128) {
+			return true;
+		}
+		sleep_us(80);
+	} while (now_us() < end);
+	printf("adreno7: no panel copy window after line %u\n", after);
+	return false;
+}
+
+static bool
+g7_animate(volatile uint32_t *target, const volatile uint32_t *screen)
+{
+	/* adreno7_frames=N stops test 11 on frame 1..420 (default 420).
+	 * Hold that frame for readback since a USB screenshot can span
+	 * several refreshes while the animation is running. */
+	uint32_t frames = G7_FRAMES;
+	if (PE_parse_boot_argn("adreno7_frames", &frames, sizeof(frames)) &&
+	    (!frames || frames > G7_FRAMES)) {
+		printf("adreno7: expected 1..%u frames\n", G7_FRAMES);
+		return false;
+	}
+	if (!hakios_display_scan_start() || hakios_display_scan_video()) {
+		printf("adreno7: animation needs command-mode scan counters\n");
+		return false;
+	}
+	uint32_t previous, initial_line;
+	if (!hakios_display_scan(&previous, &initial_line)) {
+		return false;
+	}
+	uint64_t start = now_us(), longest = 0;
+	unsigned late = 0;
+	printf("adreno7: two render targets %#llx/%#llx, %u frames at 30 fps requested\n",
+	    g7_tile.address, g7_spare.address, frames);
+	for (unsigned n = 1; n <= frames; n++) {
+		unsigned right, up;
+		g7_motion(n, &right, &up);
+		uint32_t mrt = (uint32_t)g7_spare.address + 4096;
+		g7_draw_state(mrt, right, up);
+		if (!g7_finish(target, "animation draw")) {
+			return false;
+		}
+		hakios_cache_invalidate(g7_spare.memory, g7_spare.memory + g7_spare.size);
+		const volatile uint32_t *pixels = (const volatile uint32_t *)(g7_spare.memory + 4096);
+		/* A grid keeps the check within one frame. Check the last
+		 * frame in full after presentation to avoid a visible pause. */
+		if (!g7_guards(pixels) || !g7_texture_check(pixels, right, up, 19)) {
+			printf("adreno7: bad draw %u at +%u,-%u\n", n, right, up);
+			return false;
+		}
+		g7_copy_rectangle(mrt);
+		uint64_t due = start + (uint64_t)n * 1000000 / 30;
+		uint64_t now = now_us();
+		if (now < due) {
+			sleep_us((uint32_t)(due - now));
+		}
+		uint32_t before, after, line;
+		if (!g7_scan_window(&before, previous)) {
+			return false;
+		}
+		previous = before;
+		uint64_t sent = now_us();
+		if (!g7_drain("animation present") || !hakios_display_scan(&after, &line)) {
+			return false;
+		}
+		uint64_t elapsed = now_us() - sent;
+		if (elapsed > longest) {
+			longest = elapsed;
+		}
+		if (after != before && (after - before != 1 || line >= g7_top + G7_Y)) {
+			late++;
+		}
+		/* Drain includes CP_WAIT_MEM_WRITES. Check the moving strip in
+		 * scanout before releasing the old front for the next draw. */
+		hakios_barrier();
+		for (unsigned y = G7_Y; y < G7_Y + G7_HEIGHT; y += 37) {
+			for (unsigned x = G7_X; x < G7_X + G7_WIDTH; x += 31) {
+				if (screen[(g7_top + y) * (g7_pitch / 4) + g7_left + x] != pixels[y * G7_SIDE + x]) {
+					printf("adreno7: stale frame %u at %u,%u\n", n, x, y);
+					return false;
+				}
+			}
+		}
+		struct gpu_block old = g7_tile;
+		g7_tile = g7_spare;
+		g7_spare = old;
+		if (n % 60 == 0 || n == frames) {
+			printf("adreno7: frame %u +%u,-%u in %llu us, longest copy %llu us, late %u\n",
+			    n, right, up, now_us() - start, longest, late);
+		}
+	}
+	const volatile uint32_t *last = (const volatile uint32_t *)(g7_tile.memory + 4096);
+	unsigned right, up;
+	g7_motion(frames, &right, &up);
+	return g7_texture_check(last, right, up, 1) && g7_draw_frame(screen) && !late;
 }

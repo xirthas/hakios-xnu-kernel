@@ -2514,7 +2514,7 @@ ring_register(uint32_t number, uint32_t value)
 
 /* What has been written to the ring since the last time: out to memory, and the core told how far to read. */
 static void
-ring_send(void)
+ring_send_to(vm_offset_t wptr)
 {
 	if (ring_at >= ring_sent) {
 		to_memory(core_ring.memory + 4 * ring_sent, 4 * (ring_at - ring_sent));
@@ -2523,7 +2523,7 @@ ring_send(void)
 		to_memory(core_ring.memory, 4 * ring_at);
 	}
 	ring_sent = ring_at;
-	wr(gpu.base + CP_RB_WPTR, ring_at);
+	wr(wptr, ring_at);
 }
 
 /* Let the 3D core have what is in the ring, and wait until it has taken all of it and rests. */
@@ -2535,7 +2535,7 @@ ring_run(const char *what)
 	printf("adreno: %u: about to have the 3D core %s: the ring up to word %u\n", step, what, ring_at);
 	snprintf(last_write, sizeof(last_write), "step %u had the 3D core %s", step, what);
 	hold(true);
-	ring_send();
+	ring_send_to(gpu.base + CP_RB_WPTR);
 	for (int i = 0; i < 20000 && (taken != ring_at || (status & ~1u)); i++) {
 		sleep_us(100);
 		taken = rd(gpu.base + CP_RB_RPTR);
@@ -3958,7 +3958,7 @@ hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t cou
 	ring(CORE_SCRATCH_ADDRESS + GPU_FENCE_AT);
 	ring(0);
 	ring(gpu_fence);
-	ring_send();
+	ring_send_to(gpu.base + CP_RB_WPTR);
 	return gpu_fence;
 }
 
@@ -4621,11 +4621,10 @@ hakios_adreno_init(void)
 	bool by_itself = false;
 
 	const struct hakios_board *board = hakios_board();
-	/* adreno7=N selects a cold A730v3 probe (1 clocks, 2 GMU and HFI,
-	 * 3 GX power, 4 authenticated ZAP and two CP memory writes, 5 offscreen solid fills,
-	 * 6 display the fills, 7 draw and display a shaded triangle, 8 sample a BGRA8 texture
-	 * on a rectangle from /gpu/texture.bgra, 9 bilinear filtering, 10 bilinear filtering
-	 * and premultiplied source-over with /gpu/overlay.bgra), then stops DMA. */
+	/* adreno7=N runs a cold A730v3 test and stops DMA. 1 clocks, 2 GMU/HFI,
+	 * 3 GX, 4 ZAP/CP stores, 5 solid fills, 6 display fills, 7 triangle,
+	 * 8 nearest texture, 9 bilinear, 10 premultiplied source-over,
+	 * 11 double-buffered animation with panel scan counters. */
 	uint32_t test = 0;
 	if (board && board->gen7.chip_id && PE_parse_boot_argn("adreno7", &test, sizeof(test)) && test) {
 		gen7_probe(&board->gen7, test);

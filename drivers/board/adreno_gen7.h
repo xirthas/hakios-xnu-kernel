@@ -736,13 +736,15 @@ g7_prepare(uint32_t test)
 	return (test < 5 || g7_surface(test)) && g7_context(&core_space, 2, 0);
 }
 
+static bool g7_animating;
+
 /* No timestamp packet before the authenticated transition. Drain both
  * the ring and the engine. A drained ring alone cannot prove a store. */
 static bool
 g7_drain(const char *phase)
 {
-	to_memory(core_ring.memory, ring_at * 4);
-	wr(G7_R(0x807), ring_at);
+	/* Each submission fits in an empty ring. Flush both spans on wrap. */
+	ring_send_to(G7_R(0x807));
 	hakios_barrier();
 	if (!g7_wait(G7_R(0x806), ~0u, ring_at, phase) ||
 	    !g7_wait(G7_R(0x210), 1u << 23, 0, "RBBM busy") || rd(G7_R(0x821))) {
@@ -758,7 +760,9 @@ g7_drain(const char *phase)
 		    rd(G7_R(0x806)), ring_at, rd(G7_R(0x210)), rd(G7_R(0x821)), rd(G7_R(0x201)));
 		return false;
 	}
-	printf("adreno7: %s drained %u\n", phase, ring_at);
+	if (!g7_animating) {
+		printf("adreno7: %s drained %u\n", phase, ring_at);
+	}
 	return !space_faulted(&core_space);
 }
 
@@ -767,22 +771,25 @@ g7_finish(volatile uint32_t *target, const char *phase)
 {
 	/* A fence in the uncached target proves the clean reached memory
 	 * before CPU readback, independently of ring progress. */
+	static uint32_t sequence = 0x7b117;
+	/* A previous draw's completion must never release the next buffer. */
+	uint32_t expected = sequence++;
 	ring_command(CP_EVENT_WRITE, 1);
 	ring(33); /* CCU_CLEAN_COLOR */
 	ring_command(CP_EVENT_WRITE, 4);
 	ring(49 | (1u << 27)); /* CACHE_CLEAN with a 32-bit completion write */
 	ring(CORE_TARGET_ADDRESS + 64);
 	ring(0);
-	ring(0x7b117);
+	ring(expected);
 	ring_command(CP_WAIT_FOR_IDLE, 0);
 	if (!g7_drain(phase)) {
 		return false;
 	}
-	for (unsigned i = 0; i < 1000 && target[16] != 0x7b117; i++) {
+	for (unsigned i = 0; i < 1000 && target[16] != expected; i++) {
 		spin_us(10);
 	}
 	hakios_barrier();
-	if (target[16] != 0x7b117) {
+	if (target[16] != expected) {
 		printf("adreno7: %s missing fence, read %#x\n", phase, target[16]);
 		return false;
 	}
@@ -809,6 +816,7 @@ g7_wait_writes(void)
 	ring_command(CP_WAIT_FOR_IDLE, 0);
 }
 
+#define G7_SCANOUT 0x20000000u
 #include "adreno_gen7_draw.h"
 
 /* A7xx uses different SP, TPL1, CCU and event encodings from the A6xx
@@ -891,7 +899,6 @@ g7_verify_frame(volatile uint32_t *target)
 	return true;
 }
 
-#define G7_SCANOUT 0x20000000u
 #define G7_COPY_BYTES (64u * 1024)
 extern const volatile uint32_t *MiniIOMobileFramebufferTake(uint32_t bytes, uint64_t *physical);
 
@@ -915,7 +922,7 @@ g7_copy(uint32_t bytes)
 }
 
 static bool
-g7_present(void)
+g7_present(volatile uint32_t *target)
 {
 	/* Only add the scanout mapping after the private frame and its guards
 	 * passed. The display controller keeps scanning the boot address. */
@@ -946,11 +953,17 @@ g7_present(void)
 		return false;
 	}
 	printf("adreno7: CP_MEMCPY verified %u scanout bytes\n", bytes);
-	return true;
+	if (!g7_spare.memory) {
+		return true;
+	}
+	g7_animating = true;
+	bool ok = g7_animate(target, screen);
+	g7_animating = false;
+	return ok;
 }
 
 static bool
-g7_command(const struct hakios_gen7 *p, bool draw)
+g7_command(const struct hakios_gen7 *p, uint32_t test)
 {
 	volatile uint32_t *target = (volatile uint32_t *)block_uncached(&core_target);
 	if (!target || target[1]) {
@@ -1050,17 +1063,17 @@ g7_command(const struct hakios_gen7 *p, bool draw)
 			return false;
 		}
 	}
-	if (!draw) {
+	if (test < 5) {
 		return true;
 	}
 	bool rendered = g7_tile.memory ? g7_draw_tile(target) : g7_draw(target);
-	return rendered && g7_verify_frame(target);
+	return rendered && g7_verify_frame(target) && (test < 6 || g7_present(target));
 }
 
 static void
 gen7_probe(const struct hakios_gen7 *p, uint32_t test)
 {
-	if (p->chip_id != 0x07030002 || test > 10 || g7_gmu) {
+	if (p->chip_id != 0x07030002 || test > 11 || g7_gmu) {
 		return;
 	}
 	printf("adreno7: chip %#x test %u\n", p->chip_id, test);
@@ -1094,10 +1107,7 @@ gen7_probe(const struct hakios_gen7 *p, uint32_t test)
 			ok = g7_power(p);
 		}
 		if (ok && test >= 4) {
-			ok = g7_command(p, test >= 5);
-		}
-		if (ok && test >= 6) {
-			ok = g7_present();
+			ok = g7_command(p, test);
 		}
 		bool fault = g7_slots && space_faulted(&gmu_space);
 		if (g7_slots > 2 && space_faulted(&core_space)) {

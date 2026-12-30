@@ -623,7 +623,7 @@ gen7_draw_packets(bool textured, unsigned expected_draws)
 {
 	static uint32_t packets[RING_WORDS];
 	core_ring.memory = (vm_offset_t)packets;
-	g7_draw_state();
+	g7_draw_state(G7_MRT, 0, 0);
 	unsigned draws = 0, programs = 0;
 	bool sampler = false;
 	uint32_t descriptor = 0, blend = 0, factors = 0;
@@ -701,15 +701,15 @@ gen7_texture(void)
 		const uint32_t *row = (const uint32_t *)(g7_texture[0].memory + y * 512);
 		CHECK(!memcmp(row, source[y], 384) && !row[96] && !row[127], "padded row %u", y);
 	}
-	CHECK(g7_texture_check(&tile[0][0]), "valid 7x texture rejected");
+	CHECK(g7_texture_check(&tile[0][0], 0, 0, 1), "valid 7x texture rejected");
 	tile[384][384] = 0;
-	CHECK(!g7_texture_check(&tile[0][0]), "missed hole at primitive boundary");
+	CHECK(!g7_texture_check(&tile[0][0], 0, 0, 1), "missed hole at primitive boundary");
 	tile[384][384] = source[32][48];
 	tile[607][719] = source[63][94];
-	CHECK(!g7_texture_check(&tile[0][0]), "missed incorrect last texel");
+	CHECK(!g7_texture_check(&tile[0][0], 0, 0, 1), "missed incorrect last texel");
 	tile[607][719] = source[63][95];
 	tile[608][719] = source[63][95];
-	CHECK(!g7_texture_check(&tile[0][0]), "missed write outside the rectangle");
+	CHECK(!g7_texture_check(&tile[0][0], 0, 0, 1), "missed write outside the rectangle");
 	gen7_draw_packets(true, 1);
 }
 
@@ -771,6 +771,77 @@ gen7_blend(void)
 }
 
 static void
+gen7_animation(void)
+{
+	static uint32_t background[64 * 96], overlay[64 * 96], packets[RING_WORDS];
+	for (unsigned i = 0; i < 64 * 96; i++) {
+		background[i] = 0xff000000 | i;
+	}
+	overlay[0] = 0xffffffff;
+	overlay[1] = 0x80800000;
+	image_data = (const uint8_t *)background;
+	overlay_data = (const uint8_t *)overlay;
+	image_size = sizeof(background);
+	if (!g7_layout(801, 803, true) || !g7_draw_prepare(11)) {
+		CHECK(false, "animation setup failed");
+		return;
+	}
+	CHECK(g7_tile.memory != g7_spare.memory && g7_tile.address + g7_tile.size <= g7_spare.address &&
+	    g7_spare.address + g7_spare.size <= G7_SCANOUT, "overlapping render targets");
+	unsigned right, up;
+	for (unsigned n = 0; n <= G7_FRAMES; n++) {
+		g7_motion(n, &right, &up);
+		CHECK(right <= 240 && up <= 40, "motion bounds");
+		if (n % 120 == 0) { CHECK(!right && !up, "round trip"); }
+		if (n % 120 == 60) { CHECK(right == 240 && !up, "turnaround"); }
+		if (n % 60 == 30) { CHECK(right == 120 && up == 40, "arc"); }
+	}
+	for (unsigned i = 324; i <= 624; i++) {
+		float f = i;
+		uint32_t bits;
+		memcpy(&bits, &f, sizeof(bits));
+		CHECK(g7_offset(i) == bits, "viewport offset %u", i);
+	}
+	core_ring.memory = (vm_offset_t)packets;
+	uint32_t mrt = (uint32_t)g7_spare.address + 4096;
+	g7_draw_state(mrt, 120, 40);
+	unsigned draws = 0;
+	uint32_t base = 0, x = 0, y = 0, origin = 0, end = 0;
+	for (unsigned i = 0; i < ring_at;) {
+		uint32_t h = packets[i++];
+		unsigned type = h >> 28, count = h & (type == 4 ? 127 : 16383);
+		if (type == 4) {
+			switch (h >> 8 & 0x3ffff) {
+			case 0x8825: base = packets[i]; break;
+			case 0x8010: x = packets[i]; break;
+			case 0x8012: y = packets[i]; break;
+			case 0x80f0: origin = packets[i]; break;
+			case 0x80f1: end = packets[i]; break;
+			}
+		} else if (((h >> 16) & 127) == 0x38) {
+			CHECK(base == mrt && x == g7_offset(draws ? 504 : 384) &&
+			    y == g7_offset(draws ? 344 : 384), "only the overlay moves");
+			CHECK(origin == (draws ? 0x00a00030 : 0) && end == (draws ? 0x025f02cf : 0x02ff02ff),
+			    "clip moving foreground to background");
+			draws++;
+		}
+		i += count;
+	}
+	CHECK(draws == 2 && ring_at + 8 < RING_WORDS, "draw submission");
+	/* Wrap inside the first copy and check every source/destination pair. */
+	ring_at = RING_WORDS - 3;
+	g7_copy_rectangle(mrt);
+	for (unsigned row = 0; row < 448; row++) {
+		unsigned at = (RING_WORDS - 3 + 6 * row) % RING_WORDS;
+		CHECK(((packets[at] >> 16) & 127) == 0x75 && packets[(at + 1) % RING_WORDS] == 672 &&
+		    packets[(at + 2) % RING_WORDS] == mrt + 4 * (768 * (160 + row) + 48) &&
+		    packets[(at + 4) % RING_WORDS] == G7_SCANOUT + 4 * (801 * (177 + row) + 64),
+		    "wrong copy at row %u", row);
+	}
+	CHECK(ring_at == 448 * 6 + 2 - 3, "rectangle submission and wait");
+}
+
+static void
 gen7_quiesce(void)
 {
 	g7_smmu = SMMU;
@@ -820,6 +891,7 @@ main(int argc, char **argv)
 		{ "gen7_fill", gen7_fill }, { "gen7_copy", gen7_copy },
 		{ "gen7_triangle", gen7_triangle }, { "gen7_triangle_packets", gen7_triangle_packets },
 		{ "gen7_texture", gen7_texture }, { "gen7_linear", gen7_linear }, { "gen7_blend", gen7_blend },
+		{ "gen7_animation", gen7_animation },
 		{ "gen7_quiesce", gen7_quiesce }, { "gen7_bad_ack", gen7_bad_ack },
 		{ "quiesce_second_stream", quiesce_second_stream }, { "map_fails_between_levels", map_fails_between_levels },
 		{ "unmap_makes_no_tables", unmap_makes_no_tables }, { "stale_stop_measures_ahb", stale_stop_measures_ahb },
