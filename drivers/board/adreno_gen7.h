@@ -178,8 +178,8 @@ g7_empty(void)
 }
 
 static unsigned g7_slots;
-static bool g7_started, g7_oob;
-static volatile uint32_t *g7_queue;
+static bool g7_started, g7_oob, g7_cp;
+static volatile struct hfi_table *g7_hfi;
 
 static bool
 g7_context(struct gpu_space *s, unsigned asid, unsigned sid)
@@ -215,9 +215,12 @@ g7_context(struct gpu_space *s, unsigned asid, unsigned sid)
 	if (!(rd(cb) & 1) || (rd(g7_smmu) & 0x401) != 0x400) {
 		return false;
 	}
-	for (unsigned i = 0; i < 2; i++) {
+	/* Bind both the main and LPAC fetch streams to the same test pages.
+	 * The secure SID pair is never attached. */
+	unsigned slots = s == &core_space ? 4 : 2;
+	for (unsigned i = 0; i < slots; i++) {
 		unsigned slot = g7_slots++;
-		uint32_t match = SMMU_SMR_VALID | sid | (i << 10);
+		uint32_t match = SMMU_SMR_VALID | (sid + i / 2) | ((i & 1) << 10);
 		wr(g7_smmu + SMMU_S2CR(slot), SMMU_S2CR_FAULT);
 		wr(g7_smmu + SMMU_SMR(slot), match);
 		wr(g7_smmu + SMMU_S2CR(slot), s->context);
@@ -228,7 +231,8 @@ g7_context(struct gpu_space *s, unsigned asid, unsigned sid)
 			return false;
 		}
 	}
-	printf("adreno7: context %u ASID %u streams %#x/%#x\n", s->context, asid, sid, sid | 0x400);
+	printf("adreno7: context %u ASID %u streams %#x/%#x%s\n", s->context, asid, sid, sid | 0x400,
+	    slots == 4 ? " and LPAC 1/0x401" : "");
 	return true;
 }
 
@@ -237,6 +241,13 @@ g7_context(struct gpu_space *s, unsigned asid, unsigned sid)
 static void
 g7_stop(void)
 {
+	if (g7_cp) {
+		if (!(rd(G7_M(0x1f8d0)) & 3)) {
+			wr(G7_R(0x808), 3); /* halt SQE before releasing GX */
+			hakios_barrier();
+		}
+		g7_cp = false;
+	}
 	if (g7_oob) {
 		wr(G7_M(0x1f994), 1u << 31);
 		hakios_barrier();
@@ -269,8 +280,8 @@ g7_load(void)
 	    !block_new(&gmu_space, &gmu_log, G7_LOG_IOVA, 0x4000, PTE_GMU)) {
 		return false;
 	}
-	g7_queue = (volatile uint32_t *)block_uncached(&gmu_hfi);
-	if (!g7_queue || !g7_context(&gmu_space, 1, 5)) {
+	g7_hfi = (volatile struct hfi_table *)block_uncached(&gmu_hfi);
+	if (!g7_hfi || !g7_context(&gmu_space, 1, 5)) {
 		return false;
 	}
 
@@ -359,16 +370,16 @@ g7_boot(const struct hakios_gen7 *p)
 
 	/* HFI v2 table: space for 17 headers, three queues live. The first
 	 * 4 KiB ring starts after the table rounded up to 16 bytes. */
-	g7_queue[1] = 210;
-	g7_queue[2] = 6;
-	g7_queue[3] = 12;
-	g7_queue[4] = g7_queue[5] = 3;
-	for (unsigned i = 0; i < 3; i++) {
-		volatile uint32_t *q = g7_queue + 6 + 12 * i;
-		q[0] = 1;
-		q[1] = G7_HFI_IOVA + 848 + 4096 * i;
-		q[2] = (i == 2 ? 40 : 10) << 8 | i;
-		q[3] = 1024;
+	g7_hfi->words = sizeof(*g7_hfi) / 4;
+	g7_hfi->first_queue = 6;
+	g7_hfi->queue_words = sizeof(struct hfi_queue) / 4;
+	g7_hfi->queues = g7_hfi->active_queues = HFI_QUEUES;
+	for (unsigned i = 0; i < HFI_QUEUES; i++) {
+		volatile struct hfi_queue *q = &g7_hfi->queue[i];
+		q->status = 1;
+		q->start = G7_HFI_IOVA + HFI_QUEUE_AT(i);
+		q->type = (i == 2 ? 40 : 10) << 8 | i;
+		q->words = HFI_QUEUE_WORDS;
 	}
 	wr(G7_FW, 0);
 	wr(G7_M(0x1f801), 2); /* cold boot */
@@ -410,10 +421,11 @@ static bool
 g7_send(uint32_t id, const void *packet, unsigned words)
 {
 	const uint32_t *msg = packet;
-	volatile uint32_t *tx = g7_queue + 6, *rx = tx + 12;
-	volatile uint32_t *cmd = g7_queue + 212, *ack = cmd + 1024;
-	unsigned at = tx[11], count = (words + 3) & ~3u;
-	if ((at & 3) || at >= 1024 || tx[10] != at || words == 0 || words > 255 || at + count >= 1024) {
+	volatile struct hfi_queue *tx = &g7_hfi->queue[0], *rx = &g7_hfi->queue[1];
+	volatile uint32_t *cmd = (volatile uint32_t *)((vm_offset_t)g7_hfi + HFI_QUEUE_AT(0));
+	volatile uint32_t *ack = cmd + HFI_QUEUE_WORDS;
+	unsigned at = tx->write, count = (words + 3) & ~3u;
+	if ((at & 3) || at >= HFI_QUEUE_WORDS || tx->read != at || words == 0 || words > 255 || at + count >= HFI_QUEUE_WORDS) {
 		return false;
 	}
 	uint32_t serial = ++hfi_number;
@@ -422,17 +434,17 @@ g7_send(uint32_t id, const void *packet, unsigned words)
 		cmd[at + i] = i < words ? msg[i] : 0xfafafafa;
 	}
 	hakios_barrier();
-	tx[11] = at + count;
+	tx->write = at + count;
 	hakios_barrier();
 	wr(G7_M(0x1f994), 1);
 	for (unsigned i = 0; i < 5000; i++) {
 		spin_us(20);
-		unsigned r = rx[10], w = rx[11];
+		unsigned r = rx->read, w = rx->write;
 		if (r == w) {
 			continue;
 		}
 		hakios_barrier();
-		if (((r | w) & 3) || r > w || w >= 1024 || w - r < 4) {
+		if (((r | w) & 3) || r > w || w >= HFI_QUEUE_WORDS || w - r < 4) {
 			return false;
 		}
 		uint32_t h = ack[r], orig = ack[r + 1], result = ack[r + 2];
@@ -442,11 +454,11 @@ g7_send(uint32_t id, const void *packet, unsigned words)
 		    ((h >> 16) & 15) != HFI_ANSWER || orig != (id | words << 8 | serial << 20) || result) {
 			return false;
 		}
-		rx[10] = r + ((n + 3) & ~3u);
+		rx->read = r + ((n + 3) & ~3u);
 		hakios_barrier();
 		return true;
 	}
-	printf("adreno7: no HFI %u ack, tx %u/%u fw %#x\n", id, tx[10], tx[11], rd(G7_FW));
+	printf("adreno7: no HFI %u ack, tx %u/%u fw %#x\n", id, tx->read, tx->write, rd(G7_FW));
 	return false;
 }
 
@@ -556,10 +568,248 @@ g7_power(const struct hakios_gen7 *p)
 	return true;
 }
 
+/* Only the fixed bootstrap packets below can reach the CP. Do not expose
+ * the ring to userspace. Keep the Gen7 protected-register spans active
+ * even for this short test (KGSL gen7_0_0_protected_regs on Gen7.4.0). */
+static const uint32_t g7_protect[CP_PROTECT_SLOTS] = {
+	PROTECT_RDONLY(0, 0x4ff), PROTECT_RDONLY(0x50b, 0x58), PROTECT_NORDWR(0x50e, 0),
+	PROTECT_NORDWR(0x510, 0), PROTECT_NORDWR(0x534, 0), PROTECT_RDONLY(0x5fb, 0x9d),
+	PROTECT_NORDWR(0x699, 0x1e9), PROTECT_NORDWR(0x8a0, 8), PROTECT_NORDWR(0x8ab, 0x24),
+	PROTECT_RDONLY(0x8d0, 0x170), PROTECT_NORDWR(0x900, 0x4d), PROTECT_NORDWR(0x98d, 0xb2),
+	PROTECT_NORDWR(0xa41, 0x1be), PROTECT_NORDWR(0xdf0, 1), PROTECT_NORDWR(0xe01, 0),
+	PROTECT_NORDWR(0xe07, 8), PROTECT_NORDWR(0x3c00, 0xc3), PROTECT_RDONLY(0x3cc4, 0x1fff),
+	PROTECT_NORDWR(0x8630, 0x1cf), PROTECT_NORDWR(0x8e00, 0), PROTECT_NORDWR(0x8e08, 0),
+	PROTECT_NORDWR(0x8e50, 0x1f), PROTECT_NORDWR(0x8e80, 0x280), PROTECT_NORDWR(0x9624, 0x1db),
+	PROTECT_NORDWR(0x9e40, 0), PROTECT_NORDWR(0x9e64, 0xd), PROTECT_NORDWR(0x9e78, 0x187),
+	PROTECT_NORDWR(0xa630, 0x1cf), PROTECT_NORDWR(0xae02, 0), PROTECT_NORDWR(0xae50, 0xf),
+	PROTECT_NORDWR(0xae66, 3), PROTECT_NORDWR(0xae6f, 3), PROTECT_NORDWR(0xb604, 3),
+	PROTECT_NORDWR(0xec00, 0xfff), PROTECT_RDONLY(0xfc00, 0x1fff), PROTECT_NORDWR(0x18400, 0x53),
+	PROTECT_RDONLY(0x18454, 4), PROTECT_NORDWR(0x18459, 0x1fff), PROTECT_NORDWR(0x1a459, 0x1fff),
+	PROTECT_NORDWR(0x1c459, 0x1fff), PROTECT_NORDWR(0x1f400, 0x443), PROTECT_RDONLY(0x1f844, 0x7b),
+	PROTECT_NORDWR(0x1f860, 0), PROTECT_NORDWR(0x1f878, 0x2a),
+	[47] = PROTECT_NORDWR(0x1f8c0, 0)
+};
+
+#include "mdt.h"
+
+/* A730 ZAP is split with its hash segment last. Pass the original signed
+ * MDT to PAS. No fallback to a previous boot's authentication. */
+static bool
+g7_zap(const struct hakios_gen7 *p)
+{
+	uint64_t bytes = 0, size = 0, answer = 0;
+	const uint8_t *header = image_file("fw", "a730_zap.mdt", &bytes);
+	const uint8_t *code = image_file("fw", "a730_zap.b01", &size);
+	uint32_t hashes;
+	struct elf_segment seg;
+	vm_offset_t meta = 0;
+	if (!code || !size || mdt_segment_count(header, bytes, 3, PAGE_SIZE) != 3 ||
+	    !mdt_split_header(header, 3, bytes, &hashes)) {
+		return false;
+	}
+	mdt_segment(header, 1, &seg);
+	if (!mdt_loaded(&seg) || !(seg.flags & (1u << 27)) || seg.file_size != size ||
+	    !mdt_within(&seg, seg.paddr, 4096) || !p->zap_base || (p->zap_base & 4095) ||
+	    p->zap_size < 4096 || pmap_valid_page(p->zap_base >> PAGE_SHIFT)) {
+		printf("adreno7: invalid zap segment or reservation\n");
+		return false;
+	}
+	if (kmem_alloc(kernel_map, &meta, PAGE_SIZE, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
+	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+		return false;
+	}
+	memcpy((void *)meta, header, bytes);
+	to_memory(meta, PAGE_SIZE);
+	if (scm("to check the Gen7 ZAP header", SCM_64 | SCM_SIP | SCM_PAS_INIT_IMAGE,
+	    SCM_VALUE_AND_BUFFER, PAS_GPU, kvtophys(meta), 0, &answer) || answer ||
+	    scm("to reserve the Gen7 ZAP page", SCM_64 | SCM_SIP | SCM_PAS_MEM_SETUP,
+	    SCM_THREE_VALUES, PAS_GPU, p->zap_base, 4096, &answer) || answer) {
+		return false;
+	}
+	volatile uint8_t *dst = (volatile uint8_t *)ml_io_map_wcomb(p->zap_base, 4096);
+	if (!dst) {
+		return false;
+	}
+	for (unsigned i = 0; i < seg.memory_size; i++) {
+		dst[i] = i < size ? code[i] : 0;
+	}
+	hakios_barrier();
+	if (scm("to authenticate Gen7 ZAP", SCM_64 | SCM_SIP | SCM_PAS_AUTH_AND_RESET,
+	    SCM_ONE_VALUE, PAS_GPU, 0, 0, &answer) || answer) {
+		return false;
+	}
+	printf("adreno7: PAS13 ZAP authenticated\n");
+	return true;
+}
+
+static void
+g7_pair(unsigned reg, uint64_t value)
+{
+	wr(G7_R(reg), (uint32_t)value);
+	wr(G7_R(reg + 1), value >> 32);
+}
+
+/* No IFPC or context switching here. The restore list still needs its
+ * four-word lock/header and the terminating dynamic counter triplet. */
+#define G7_RESTORE (CORE_SCRATCH_ADDRESS + 4096)
+static bool
+g7_prepare(void)
+{
+	uint64_t bytes = 0;
+	const uint8_t *fw = image_file("fw", "a730_sqe.fw", &bytes);
+	if (!fw || bytes < 8 || bytes > 0x20000 || (bytes & 3) ||
+	    !block_new(&core_space, &core_sqe, CORE_SQE_ADDRESS, bytes - 4, PTE_CORE | PTE_READ_ONLY) ||
+	    !block_new(&core_space, &core_ring, CORE_RING_ADDRESS, CORE_RING_SIZE, PTE_CORE | PTE_READ_ONLY) ||
+	    !block_new(&core_space, &core_scratch, CORE_SCRATCH_ADDRESS, 8192, PTE_CORE) ||
+	    !block_new(&core_space, &core_target, CORE_TARGET_ADDRESS, 4096, PTE_CORE)) {
+		return false;
+	}
+	/* The first word is the file header. SQE fetch starts at byte four. */
+	memcpy((void *)core_sqe.memory, fw + 4, bytes - 4);
+	to_memory(core_sqe.memory, core_sqe.size);
+	uint32_t *restore = (uint32_t *)(core_scratch.memory + 4096);
+	restore[3] = 1u << 16;
+	restore[4] = 0;
+	restore[5] = 0x500;
+	restore[6] = 1;
+	to_memory(core_scratch.memory, core_scratch.size);
+	return g7_context(&core_space, 2, 0);
+}
+
+/* No timestamp packet before the authenticated transition. Drain both
+ * the ring and the engine. A drained ring alone cannot prove a store. */
+static bool
+g7_drain(const char *phase)
+{
+	to_memory(core_ring.memory, ring_at * 4);
+	wr(G7_R(0x807), ring_at);
+	hakios_barrier();
+	if (!g7_wait(G7_R(0x806), ~0u, ring_at, phase) ||
+	    !g7_wait(G7_R(0x210), 1u << 23, 0, "RBBM busy") || rd(G7_R(0x821))) {
+		wr(G7_R(0x908), 0);
+		uint32_t pc = rd(G7_R(0x909)), cmd = rd(G7_R(0x909));
+		wr(G7_R(0xa87), 0);
+		uint32_t bv = rd(G7_R(0xa88));
+		printf("adreno7: SQE pc %#x packet %#x BV %#x status %#x protect %#x GBIF %#x/%#x fence %#x\n",
+		    pc, cmd, bv, rd(G7_R(0x825)), rd(G7_R(0x824)), rd(G7_R(0x3c46)), rd(G7_R(0x17)), rd(G7_M(0x23b13)));
+		printf("adreno7: wptr %u SQE control %#x base %#x clock %#x PLL %#x/%#x\n",
+		    rd(G7_R(0x807)), rd(G7_R(0x808)), rd(G7_R(0x830)), rd(g7_cc + 0x90a8), rd(g7_cc), rd(g7_cc + 0x1000));
+		printf("adreno7: %s rptr %u/%u status %#x CP fault %#x irq %#x\n", phase,
+		    rd(G7_R(0x806)), ring_at, rd(G7_R(0x210)), rd(G7_R(0x821)), rd(G7_R(0x201)));
+		return false;
+	}
+	printf("adreno7: %s drained %u\n", phase, ring_at);
+	return !space_faulted(&core_space);
+}
+
+static bool
+g7_command(const struct hakios_gen7 *p)
+{
+	volatile uint32_t *target = (volatile uint32_t *)block_uncached(&core_target);
+	if (!target || target[1]) {
+		return false;
+	}
+	target[0] = 0x11223344;
+	target[2] = 0x55667788;
+	hakios_barrier();
+	/* Gen7 GBIF, UCHE and CP control from KGSL. Keep clock gating off
+	 * for the probe, mask interrupts and leave the render pipes idle. */
+	wr(G7_R(0x3c45), 0);
+	wr(G7_R(0x16), 0);
+	wr(G7_R(0x38), 0);
+	wr(G7_R(0xae), 0);
+	wr(G7_R(0xf803), 0);
+	g7_pair(0xf800, 0);
+	wr(G7_R(0xf802), 0);
+	for (unsigned i = 0; i < 4; i++) {
+		wr(G7_R(0x3c03 + i), 0x71620);
+	}
+	wr(G7_R(0x11), 0x2120212);
+	wr(G7_R(0xe3a), 0x10240e0);
+	g7_pair(0xe07, 0x1fffffffff000ull);
+	g7_pair(0xe09, 0x1fffffffff000ull);
+	wr(G7_R(0xe17), 0x800000);
+	wr(G7_R(0xe3c), 0x6690e);
+	wr(G7_R(0xe19), 0x81);
+	wr(G7_R(0x98d), 1);
+	wr(G7_R(0x500), 1);
+	wr(G7_R(0x1f), (1u << 30) | 0xcfffff);
+	wr(g7_gpu + CP_PROTECT_CNTL, 11);
+	for (unsigned i = 0; i < CP_PROTECT_SLOTS; i++) {
+		if (g7_protect[i]) {
+			wr(g7_gpu + CP_PROTECT(i), g7_protect[i]);
+		}
+	}
+	wr(G7_R(0x844), 0x6f);
+	wr(G7_R(0xad0), 0xf);
+	wr(G7_R(0xb31), 0xf);
+	wr(G7_R(0x841), 1);
+	wr(G7_R(0xada), 1);
+	wr(G7_R(0xb30), 1);
+	g7_pair(0x800, CORE_RING_ADDRESS);
+	wr(G7_R(0x802), 0x20c); /* 32 KiB ring, 32 byte blocks */
+	g7_pair(0x804, CORE_SCRATCH_ADDRESS);
+	g7_pair(0xa98, CORE_SCRATCH_ADDRESS + 8);
+	wr(G7_R(0x807), 0);
+	g7_pair(0x830, CORE_SQE_ADDRESS);
+	hakios_barrier();
+	if (rd(G7_R(0x806)) || rd(G7_R(0x800)) != CORE_RING_ADDRESS) {
+		printf("adreno7: ring not ready\n");
+		return false;
+	}
+	printf("adreno7: starting SQE\n");
+	g7_cp = true;
+	wr(G7_R(0x808), 1);
+	ring_command(0x17, 1); /* CP_THREAD_CONTROL, disable concurrent binning */
+	ring(1u << 27);
+	ring_command(CP_ME_INIT, 7);
+	ring(0x94b); /* hardware contexts, error detection, defaults, list, no DMS */
+	ring(3);
+	ring(0x20000000);
+	ring(2);
+	ring(G7_RESTORE);
+	ring(0);
+	ring(1u << 31);
+	if (!g7_drain("CP_ME_INIT") || !g7_zap(p)) {
+		return false;
+	}
+	ring_command(CP_SET_SECURE_MODE, 1);
+	ring(0);
+	if (!g7_drain("ZAP switch")) {
+		return false;
+	}
+
+	/* Two different CP-generated values, with canaries on both sides.
+	 * The CPU never writes the destination word. No external address input. */
+	uint32_t expected = 0x7ace5510;
+	for (unsigned i = 0; i < 2; i++, expected = ~expected) {
+		uint32_t before = target[1];
+		ring_command(CP_MEM_WRITE, 3);
+		ring(CORE_TARGET_ADDRESS + 4);
+		ring(0);
+		ring(expected);
+		ring_command(CP_WAIT_FOR_IDLE, 0);
+		if (!g7_drain("CP_MEM_WRITE")) {
+			return false;
+		}
+		for (unsigned n = 0; n < 1000 && target[1] != expected; n++) {
+			spin_us(10);
+		}
+		hakios_barrier();
+		uint32_t observed = target[1];
+		printf("adreno7: CP_MEM_WRITE iova %#x before %#x expected %#x read %#x guards %#x/%#x\n",
+		    CORE_TARGET_ADDRESS + 4, before, expected, observed, target[0], target[2]);
+		if (before == expected || observed != expected || target[0] != 0x11223344 || target[2] != 0x55667788) {
+			return false;
+		}
+	}
+	return true;
+}
+
 static void
 gen7_probe(const struct hakios_gen7 *p, uint32_t test)
 {
-	if (p->chip_id != 0x07030002 || test > 3 || g7_gmu) {
+	if (p->chip_id != 0x07030002 || test > 4 || g7_gmu) {
 		return;
 	}
 	printf("adreno7: chip %#x test %u\n", p->chip_id, test);
@@ -586,12 +836,29 @@ gen7_probe(const struct hakios_gen7 *p, uint32_t test)
 	printf("adreno7: clocks PASS\n");
 	if (test >= 2) {
 		bool ok = g7_boot(p);
+		if (ok && test >= 4) {
+			ok = g7_prepare();
+		}
 		if (ok && test >= 3) {
 			ok = g7_power(p);
 		}
+		if (ok && test >= 4) {
+			ok = g7_command(p);
+		}
 		bool fault = g7_slots && space_faulted(&gmu_space);
-		printf("adreno7: test %u %s global fault %#x\n", test,
-		    ok && !fault && !rd(g7_smmu + SMMU_SGFSR) ? "PASS" : "FAIL", rd(g7_smmu + SMMU_SGFSR));
+		if (g7_slots > 2 && space_faulted(&core_space)) {
+			fault = true;
+		}
+		unsigned slots = g7_slots;
 		g7_stop();
+		/* Do not claim a successful test if the loader would inherit DMA. */
+		for (unsigned i = 0; i < slots; i++) {
+			if ((rd(g7_smmu + SMMU_S2CR(i)) & 0x30000) != SMMU_S2CR_FAULT) {
+				fault = true;
+			}
+		}
+		uint32_t global = rd(g7_smmu + SMMU_SGFSR), reset = rd(G7_RESET);
+		printf("adreno7: test %u %s global fault %#x reset %u detached %u\n", test,
+		    ok && !fault && !global && reset == 1 ? "PASS" : "FAIL", global, reset, slots);
 	}
 }

@@ -170,6 +170,7 @@ D:	Documentation/boot-args.md
 
 GPU AND METAL
 F:	drivers/board/adreno.c
+F:	drivers/board/adreno_gen7.h
 F:	drivers/board/adreno_profile.h
 F:	drivers/board/gen8_regs.h
 F:	drivers/iokit/BoardGPU.cpp
@@ -182,7 +183,7 @@ T:	workbench/board_test.c
 T:	components/metal/plugin/Makefile (make -C components/metal/plugin test)
 D:	Documentation/metal-glass.md
 D:	Documentation/metal-plugin.md
-K:	gpu-a660; gpu=, metal=
+K:	gpu-a660; gpu=, metal=, adreno7=
 
 HAPTICS
 F:	drivers/board/haptic.c

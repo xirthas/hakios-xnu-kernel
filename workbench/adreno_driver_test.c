@@ -15,6 +15,14 @@
 
 extern char log_text[];
 
+/* The driver checks whether PAS reservations are XNU-managed. Treat
+ * every model page as managed so a test can never start PAS loading. */
+typedef uint32_t ppnum_t;
+#define PAGE_SHIFT 14
+boolean_t pmap_valid_page(ppnum_t page __unused) { return true; }
+void hakios_rpmh_lock(void) { }
+void hakios_rpmh_unlock(void) { }
+
 /* ---- the registers: every address a word, 0 until written; what writing some of them does ----------- */
 
 #define REGS            8192
@@ -527,10 +535,54 @@ display_probe_bounded(void)
 	CHECK(logged("the interface's counters"), "and the probe got to its end: %s", log_text);
 }
 
+static void
+gen7_quiesce(void)
+{
+	g7_smmu = SMMU;
+	g7_gmu = GMU;
+	g7_gpu = 0x3d00000;
+	g7_slots = 6;
+	g7_cp = g7_oob = g7_started = true;
+	*reg(SMMU + SMMU_S2CR(6)) = 0x55;
+	hakios_adreno_quiesce();
+	CHECK(written(G7_R(0x808), 3, 0) == 0 && written(G7_M(0x1f994), 1u << 31, 0) == 1 &&
+	    written(G7_RESET, 1, 0) == 2, "halt SQE before releasing power and resetting GMU");
+	for (unsigned i = 0; i < 6; i++) {
+		CHECK(*reg(SMMU + SMMU_S2CR(i)) == SMMU_S2CR_FAULT, "stream slot %u still active", i);
+	}
+	CHECK(*reg(SMMU + SMMU_S2CR(6)) == 0x55, "changed another stream");
+	unsigned count = write_count;
+	hakios_adreno_quiesce();
+	CHECK(write_count == count, "quiesce touched stopped hardware");
+}
+
+static void
+gen7_bad_ack(void)
+{
+	static uint32_t shared[4096];
+	g7_hfi = (volatile struct hfi_table *)shared;
+	g7_gmu = GMU;
+	volatile uint32_t *rx = shared + 18, *reply = shared + 212 + 1024;
+	uint32_t start = 0;
+	rx[11] = 4;
+	reply[0] = 0x1030a;
+	reply[1] = 0x20010a; /* another sequence */
+	CHECK(!g7_send(HFI_START, &start, 1) && !rx[10], "accepted unrelated ack");
+	shared[16] = shared[17];
+	reply[1] = 0x20010a;
+	reply[2] = 1;
+	CHECK(!g7_send(HFI_START, &start, 1) && !rx[10], "accepted failed ack");
+	shared[16] = shared[17];
+	reply[1] = 0x30010a;
+	reply[2] = 0;
+	CHECK(g7_send(HFI_START, &start, 1) && rx[10] == 4, "failed to consume good ack");
+}
+
 int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
+		{ "gen7_quiesce", gen7_quiesce }, { "gen7_bad_ack", gen7_bad_ack },
 		{ "quiesce_second_stream", quiesce_second_stream }, { "map_fails_between_levels", map_fails_between_levels },
 		{ "unmap_makes_no_tables", unmap_makes_no_tables }, { "stale_stop_measures_ahb", stale_stop_measures_ahb },
 		{ "stale_stop_without_ahb", stale_stop_without_ahb }, { "stop_after_cx", stop_after_cx },
