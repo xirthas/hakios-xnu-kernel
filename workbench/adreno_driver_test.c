@@ -882,16 +882,21 @@ gen7_client(void)
 	uint32_t words = 4;
 	CHECK(addr && hakios_gpu_map(addr, 0x80000000, true), "IB not mapped");
 	hakios_gpu_mapped();
-	CHECK(!hakios_gpu_submit(&addr, &words, 0) && !hakios_gpu_submit(&addr, &words, RING_WORDS / 4),
+	CHECK(!hakios_gpu_submit(&addr, &words, 0) && !hakios_gpu_submit(&addr, &words, RING_WORDS / 6),
 	    "accepted empty or oversized job");
 	unsigned start = ring_at;
-	CHECK(hakios_gpu_submit(&addr, &words, 1) == 1 && !hakios_gpu_done(1), "premature completion");
+	const uint64_t ib[] = { addr, addr + 16 };
+	const uint32_t sizes[] = { words, 8 };
+	CHECK(hakios_gpu_submit(ib, sizes, 2) == 1 && !hakios_gpu_done(1), "premature completion");
 	const uint32_t *p = client_ring + start;
-	CHECK(ring_at == start + 31 && p[1] == 0x80000001 && p[3] == 51 &&
-	    ((p[12] >> 16) & 127) == CP_INDIRECT_BUFFER && p[13] == addr && !p[14] && p[15] == words,
-	    "invalid BR submission");
-	CHECK(p[17] == 0x80000001 && p[27] == (49 | (1u << 27)) &&
-	    p[28] == CORE_SCRATCH_ADDRESS + GPU_FENCE_AT && !p[29] && p[30] == 1, "bad completion packet");
+	CHECK(ring_at == start + 39 && p[1] == 0x80000001 && p[3] == 51, "invalid submission header or size");
+	for (unsigned i = 0; i < 2; i++) {
+		const uint32_t *entry = p + 12 + 6 * i;
+		CHECK(entry[0] == 0x70970001 && entry[1] == 3 && ((entry[2] >> 16) & 127) == CP_INDIRECT_BUFFER &&
+		    entry[3] == ib[i] && !entry[4] && entry[5] == sizes[i], "bad BR + BV entry for IB %u", i);
+	}
+	CHECK(p[25] == 0x80000001 && p[35] == (49 | (1u << 27)) &&
+	    p[36] == CORE_SCRATCH_ADDRESS + GPU_FENCE_AT && !p[37] && p[38] == 1, "bad completion packet");
 	client_scratch[GPU_FENCE_AT / 4] = 1;
 	*reg(G7_R(0x806)) = ring_at;
 	CHECK(hakios_gpu_done(1) && hakios_gpu_unmap(addr, 4096), "IB not retired");

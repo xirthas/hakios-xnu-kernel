@@ -3938,9 +3938,8 @@ hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t cou
 	if (count > RING_WORDS / 4) {
 		return 0;               /* (more than the ring holds: and 26 + 4 x count wraps from 2^30 on) */
 	}
-	/* Gen7 adds two thread selects, cache invalidation and a
-	 * memory-write wait. Reserve the full worst case before emitting. */
-	wanted = (gpu_gen7 ? 32 : 26) + 4 * count;
+	/* Gen7 also selects both threads at the start of each IB. */
+	wanted = gpu_gen7 ? 32 + 6 * count : 26 + 4 * count;
 	if (wanted >= RING_WORDS || !count) {
 		return 0;
 	}
@@ -3969,8 +3968,7 @@ hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t cou
 		gpu_fence = 1;
 	}
 	if (gpu_gen7) {
-		/* Concurrent binning is disabled by ME_INIT. Synchronize and
-		 * select BR for our sysmem IBs, then drop stale cache lines. */
+		/* Synchronize and select BR for the kernel's cache operations. */
 		ring_command(0x17, 1); /* CP_THREAD_CONTROL */
 		ring(0x80000001);
 		ring_command(CP_EVENT_WRITE, 1);
@@ -3982,6 +3980,13 @@ hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t cou
 	ring_command(CP_EVENT_WRITE, 1);
 	ring(EVENT_INVALIDATE_COLOR);
 	for (uint32_t i = 0; i < count; i++) {
+		if (gpu_gen7) {
+			/* Freedreno selects BR and disables concurrent binning
+			 * inside the IB. Both SQEs must reach that thread control
+			 * packet, even when the previous IB finished on BR only. */
+			ring_command(0x17, 1); /* CP_THREAD_CONTROL */
+			ring(3); /* BR + BV */
+		}
 		ring_command(CP_INDIRECT_BUFFER, 3);
 		ring((uint32_t)addresses[i]);
 		ring((uint32_t)(addresses[i] >> 32));
