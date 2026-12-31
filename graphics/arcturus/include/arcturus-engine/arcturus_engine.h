@@ -87,6 +87,10 @@ void arcturus_engine_cb_set_statics_exclude(arcturus_engine_cb *cb, uint32_t blo
 arcturus_engine_device *arcturus_engine_open(void);
 /* whether this driver's tables are for a GPU of that chip ID (arcturus_engine_open() refuses any other, with arcturus_engine_error()) */
 bool arcturus_engine_chip_known(uint32_t chip);
+/* Process-wide hardware target, selected by arcturus_engine_open before creating Metal objects. */
+const char *arcturus_engine_gpu_name(void);
+bool arcturus_engine_supports_gmem(void);
+bool arcturus_engine_supports_ubwc(void);
 /* (for the tests: a device on the fake GPU, which runs the packets in this process) */
 arcturus_engine_device *arcturus_engine_open_fake(void);
 void arcturus_engine_close(arcturus_engine_device *device);

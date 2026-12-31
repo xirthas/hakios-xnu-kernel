@@ -3066,11 +3066,19 @@ hm_shown(const char *name)
 	if (name == NULL) {
 		return false;
 	}
-	if (strcmp(name, "backboardd") == 0) {
-		return true;
-	}
 	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
 		args[0] = 0;
+	}
+	/* Isolate first device tests from the window server. Unlike metal_procs,
+	 * this explicit list replaces the defaults, even for backboardd. */
+	for (at = args; *at; at += strcspn(at, " ")) {
+		at += strspn(at, " ");
+		if (strncmp(at, "metal_only=", 11) == 0) {
+			return hm_listed(at + 11, name);
+		}
+	}
+	if (strcmp(name, "backboardd") == 0) {
+		return true;
 	}
 	if ((at = strstr(args, "metal_not=")) != NULL && hm_listed(at + 10, name)) {
 		return false;
@@ -3331,8 +3339,7 @@ hm_shared_cache_parent(const char *dir)
 		const char *name = getprogname();
 
 		if (!hm_shown(name)) {
-			HM_ONCE("%s is not shown the device: the window server is%s%s (metal_all=1: every process; "
-			    "metal_procs=NAME,NAME: those too)\n", name ? name : "?", HM_SHOWN[0] ? ", and " : "", HM_SHOWN);
+			HM_ONCE("%s is not shown the device by the process filter\n", name ? name : "?");
 			return nil;     /* (not released: before -init, _MTLDevice's -dealloc reads what -init never set) */
 		}
 	}
@@ -3416,7 +3423,8 @@ hm_shared_cache_parent(const char *dir)
 	}
 	/* Without this the device inherits _MTLDevice's own name, "Apple GPU": true of the code, false of the hardware.
 	 * The chip id is asked of the kernel (arcturus-engine reads it off the GPU's parameters), not written down. */
-	_name = [[NSString alloc] initWithFormat:@"Adreno 642L (Arcturus Engine 2.0, chip %#llx)", (unsigned long long)arcturus_engine_gpu_id(_gpu)];
+	_name = [[NSString alloc] initWithFormat:@"%s (Arcturus Engine 2.0, chip %#llx)",
+		arcturus_engine_gpu_name(), (unsigned long long)arcturus_engine_gpu_id(_gpu)];
 	/* The struct -targetDeviceInfo answers by pointer, filled once here where nobody can have asked yet: the name
 	 * with its spaces removed is Apple's own rule for a device that does not answer, and the bytes are copied into
 	 * the object because the pointer is handed out for as long as the device lives. */
@@ -4896,6 +4904,8 @@ static BOOL
 hm_compress_ok(void)
 {
 	static int off = -1;
+
+	if (!arcturus_engine_supports_ubwc()) return NO;
 
 	if (off < 0) {
 		char args[1024] = {0};
@@ -7173,10 +7183,11 @@ hm_touch_lat_on(void)
 	if (_cb != NULL) {
 		arcturus_engine_cb_skip_refused(_cb, !hm_strict());
 		arcturus_engine_cb_set_profile(_cb, hm_fps_on());
-		arcturus_engine_cb_set_gmem(_cb, hm_gmem_on() || hm_gmem_draws() != 0);
+		const bool tiles = arcturus_engine_supports_gmem();
+		arcturus_engine_cb_set_gmem(_cb, tiles && (hm_gmem_on() || hm_gmem_draws() != 0));
 		arcturus_engine_cb_set_gmem_min_draws(_cb, hm_gmem_draws());
 		arcturus_engine_cb_set_gmem_max_tiles(_cb, hm_gmem_max_tiles());
-		arcturus_engine_cb_set_gmem_binning(_cb, hm_binning_on());
+		arcturus_engine_cb_set_gmem_binning(_cb, tiles && hm_binning_on());
 		arcturus_engine_cb_set_null_fs_textures(_cb, (hm_gmem_off() & 32) != 0);   /* 32: no texture reads, to time the shaders alone */
 		/*
 		 * The static groups (the core's appendGrouped: a draw's program-and-pass state set as one draw-state group,

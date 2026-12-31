@@ -275,6 +275,18 @@ bool arcturus_engine_chip_known(uint32_t chip) {
     return chip == 0 || chip == a6xx::kChipId || chip == a6xx::kChipIdA730;
 }
 
+// Metal must select a supported layout before allocating a texture or
+// recording a pass. A730v3 currently has only the linear sysmem path.
+const char* arcturus_engine_gpu_name(void) {
+    switch (a6xx::activeChipId()) {
+        case a6xx::kChipId: return "Adreno 642L";
+        case a6xx::kChipIdA730: return "Adreno 730v3";
+        default: return "Adreno";
+    }
+}
+bool arcturus_engine_supports_gmem(void) { return a6xx::activeChipId() == a6xx::kChipId; }
+bool arcturus_engine_supports_ubwc(void) { return a6xx::activeChipId() == a6xx::kChipId; }
+
 static arcturus_engine_device* deviceOn(std::unique_ptr<Transport> t) {
     auto* d = new arcturus_engine_device;
     d->gpu = std::make_unique<Gpu>(std::move(t));

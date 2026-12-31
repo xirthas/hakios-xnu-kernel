@@ -24,6 +24,22 @@ UBWC are disabled on this target. The device test runs through the public
 C ABI with AIR compiled on the phone. System Metal integration needs
 separate testing.
 
+## Isolated Metal testing
+
+Build the arm64e plug-in with `bash darwin/userland/arcturus.sh` from the
+repository root. Install its executable and `runtime/ArcturusEngine.plist`
+(as `Info.plist`) in `/hakios/lib/ArcturusEngine.bundle`. Metal looks for
+`/System/Library/Extensions/HakiosMetal.bundle`, which resolves through
+`/hakios/lib/HakiosMetal.bundle` to that directory.
+
+With `gpu=1 metal=1`, use `metal_only=client` for the first hardware test.
+This comma-separated list replaces the default process selection, including
+backboardd, installed apps and `metal_all`. Match executable names exactly.
+This filter controls device discovery and provides no security boundary.
+Use `metal_strict=1` to fail a command buffer on a refused command.
+The IOAcceleratorES message confirms publication of the plug-in properties.
+Check the returned MTLDevice class, GPU submissions and output independently.
+
 ## Architecture Overview
 
 ```

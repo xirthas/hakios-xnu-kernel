@@ -7,6 +7,7 @@
 #include "fixtures/tri_color_fs_bc.hpp"
 #include "fixtures/tri_tex_fs_bc.hpp"
 #include "test.hpp"
+#include <cstring>
 
 using namespace arcturus::engine;
 
@@ -19,6 +20,9 @@ TEST(a730_selects_only_supported_revisions_and_compiles_air) {
     CHECK(a6xx::selectChip(0x07030002));
     CHECK(!a6xx::selectChip(a6xx::kChipId));
     CHECK(a6xx::isA7xx());
+    CHECK(std::strcmp(arcturus_engine_gpu_name(), "Adreno 730v3") == 0);
+    CHECK(!arcturus_engine_supports_gmem());
+    CHECK(!arcturus_engine_supports_ubwc());
     CHECK_EQ(a6xx::rbCcuCntlStaticA7xx(), 0x68u);
     CHECK_EQ(a6xx::rbCcuCntl2SysmemA730(), 0x80000000u);
     if (arcturus_engine_has_compiler()) {
@@ -35,4 +39,6 @@ TEST(a730_selects_only_supported_revisions_and_compiles_air) {
     }
     // Other tests in this process use the original A635 fixtures.
     a6xx::selectedChip.store(0);
+    CHECK(arcturus_engine_supports_gmem());
+    CHECK(arcturus_engine_supports_ubwc());
 }
