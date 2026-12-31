@@ -1728,12 +1728,16 @@ bool stageWithinLimits(const CompiledStage& c) {
 
 // TRUSTED: a read-only seed of the system image's. A file of the writable cache is taken only when it is this user's or
 // root's and no one else may write it: the directory is the process's own, but one made by an older build was open to all.
+static bool privateStageFile(const struct stat& st) {
+    return S_ISREG(st.st_mode) && (st.st_uid == geteuid() || st.st_uid == 0) &&
+           (st.st_mode & (S_IWGRP | S_IWOTH)) == 0;
+}
+
 std::unique_ptr<CompiledStage> stageCacheLoad(const std::string& path, bool trusted) {
     FILE* f = fopen(path.c_str(), "rb");
     if (f == nullptr) return nullptr;
     struct stat st;
-    if (!trusted && (fstat(fileno(f), &st) != 0 || !S_ISREG(st.st_mode) || (st.st_uid != geteuid() && st.st_uid != 0) ||
-                     (st.st_mode & (S_IWGRP | S_IWOTH)) != 0)) {
+    if (!trusted && (fstat(fileno(f), &st) != 0 || !privateStageFile(st))) {
         fclose(f);
         return nullptr;
     }
@@ -1916,7 +1920,9 @@ StageMemCache& stageMemCache() {
 
 bool statStageFile(const std::string& path, off_t* size, time_t* mtimeSec, long* mtimeNsec) {
     struct stat st;
-    if (path.empty() || stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return false;
+    // chmod leaves the size and mtime unchanged. Recheck permissions before
+    // reusing a compiled stage in memory, just as on a fresh disk lookup.
+    if (path.empty() || stat(path.c_str(), &st) != 0 || !privateStageFile(st)) return false;
     *size = st.st_size;
     *mtimeSec = st.st_mtime;
 #if defined(__APPLE__)
