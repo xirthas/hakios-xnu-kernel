@@ -9,3 +9,9 @@
  #include <endian.h>
  
  /* glibc */
+--- a/src/freedreno/common/freedreno_common.h
++++ b/src/freedreno/common/freedreno_common.h
+@@ -13,1 +13,2 @@
+-#include <tuple>
++#include <tuple>
++#include <type_traits>
