@@ -842,11 +842,13 @@ STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, loader_stop_poll_init);
  * runs need nobody at the device). Its timeout is at most 65 seconds; feed
  * it from a timer so that a healthy kernel can run for as long as it likes.
  */
+#define VIRT_WDT_STATUS         0x86000006u
 #define VIRT_WDT_PET            0x86000007u
 #define HV_WDT_PET_SECONDS      10
 
 static thread_call_t hv_wdt_call;
 static uint32_t hv_wdt_enabled;
+static uint32_t hv_wdt_log;
 
 #define MEMORY_REPORT_BEATS     6               /* a line about memory every so many heartbeats */
 
@@ -940,18 +942,50 @@ memory_short(void)
 	memory_volatile_surfaces(" (memory short)");
 }
 
-static void
-hv_wdt_feed(void)
+/* Gunyah returns the control word in w1 and time since the last pet in w2.
+ * Keep the result of the pet too: a live timer thread alone is no proof
+ * that the hypervisor accepted its request. */
+static int
+hv_wdt_call_smc(uint32_t function, uint32_t *ctl, uint32_t *since)
 {
-	if (hv_wdt_enabled) {
-		register uint64_t x0 __asm__("x0") = VIRT_WDT_PET;
-		register uint64_t x1 __asm__("x1") = 0;
-		register uint64_t x2 __asm__("x2") = 0;
-		register uint64_t x3 __asm__("x3") = 0;
+	register uint64_t x0 __asm__("x0") = function;
+	register uint64_t x1 __asm__("x1") = 0;
+	register uint64_t x2 __asm__("x2") = 0;
+	register uint64_t x3 __asm__("x3") = 0;
 
-		__asm__ volatile ("smc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3) : :
-		    "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17");
+	__asm__ volatile ("smc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3) : :
+	    "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17");
+	if (ctl != NULL) {
+		*ctl = (uint32_t)x1;
 	}
+	if (since != NULL) {
+		*since = (uint32_t)x2;
+	}
+	return (int32_t)x0;
+}
+
+static void
+hv_wdt_feed(bool trace)
+{
+	if (!hv_wdt_enabled) {
+		return;
+	}
+	if (!trace) {
+		(void)hv_wdt_call_smc(VIRT_WDT_PET, NULL, NULL);
+		return;
+	}
+
+	/* Only the periodic callback traces. Leave the sleep path alone, and
+	 * never wait for the console before feeding the watchdog. */
+	uint32_t ctl, before, after;
+	int status = hv_wdt_call_smc(VIRT_WDT_STATUS, &ctl, &before);
+	int pet = hv_wdt_call_smc(VIRT_WDT_PET, NULL, NULL);
+	int check = hv_wdt_call_smc(VIRT_WDT_STATUS, NULL, &after);
+	char line[160];
+
+	snprintf(line, sizeof(line), "hv_wdt: beat %llu status %d ctl %#x since %u pet %d status %d since %u\n",
+	    loader_live.heartbeat + 1, status, ctl, before, pet, check, after);
+	loader_log_line(line);
 }
 
 /*
@@ -965,7 +999,7 @@ bool
 hakios_sleep_alive(bool feed)
 {
 	if (feed) {
-		hv_wdt_feed();
+		hv_wdt_feed(false);
 		loader_live.heartbeat++;
 	}
 	return loader_live.stop != 0;
@@ -977,7 +1011,7 @@ hv_wdt_pet(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 {
 	uint64_t deadline;
 
-	hv_wdt_feed();
+	hv_wdt_feed(hv_wdt_log != 0);
 	if (++loader_live.heartbeat % MEMORY_REPORT_BEATS == 0) {
 		memory_report();
 	} else {
@@ -999,6 +1033,8 @@ static void
 hv_wdt_pet_init(void)
 {
 	PE_parse_boot_argn("hv_wdt_pet", &hv_wdt_enabled, sizeof(hv_wdt_enabled));
+	/* hv_wdt_log=1: record hypervisor status before and after each periodic watchdog feed in the RAM log. */
+	PE_parse_boot_argn("hv_wdt_log", &hv_wdt_log, sizeof(hv_wdt_log));
 	hv_wdt_call = thread_call_allocate(hv_wdt_pet, NULL);
 	hv_wdt_pet(NULL, NULL);
 }
