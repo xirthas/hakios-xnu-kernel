@@ -52,6 +52,7 @@ enum {
    MODULE_CODE_VSTOFFSET = 13,
    MODULE_CODE_SOURCE_FILENAME = 16,
    MODULE_CODE_HASH = 17,
+   MODULE_CODE_GUIDLIST = 20,
 };
 
 /* type records */
@@ -607,6 +608,25 @@ read_constants_block(struct reader *r)
          return fail(r, "constant before SETTYPE");
 
       struct air_constant *c;
+      /* LLVM 23 also uses a scalar record with a vector SETTYPE to
+       * represent a splat. Expand it like CST_CODE_DATA, preserving one
+       * value ID for the entire vector. Bound the expansion to NIR lanes. */
+      if (cur->kind == AIR_TYPE_VECTOR && (e.id == CST_CODE_FLOAT || e.id == CST_CODE_INTEGER)) {
+         const bool fp = e.id == CST_CODE_FLOAT;
+         if (e.num_ops != 1 || !cur->count || cur->count > 16 || !cur->elem ||
+             (fp ? !air_type_is_float(cur->elem) : cur->elem->kind != AIR_TYPE_INT))
+            return fail(r, "invalid scalar splat in vector constant");
+         if (!(c = new_constant(r, cur, AIR_CONST_DATA)))
+            return false;
+         c->data = rzalloc_array(r->m, uint64_t, cur->count);
+         if (!c->data)
+            return fail(r, "no memory for a vector splat");
+         c->num_elems = cur->count;
+         uint64_t value = fp ? e.ops[0] : truncate_to(cur, (uint64_t)decode_signed(e.ops[0]));
+         for (unsigned i = 0; i < cur->count; i++)
+            c->data[i] = value;
+         continue;
+      }
       switch (e.id) {
       case CST_CODE_NULL:
          if (!new_constant(r, cur, AIR_CONST_NULL))
@@ -2180,6 +2200,9 @@ read_module_block(struct reader *r)
          break;
       case MODULE_CODE_VSTOFFSET:
       case MODULE_CODE_HASH:
+      /* LLVM 23 emits a GUID list for cross-module lookup even in the
+       * single-module AIR fixtures. It defines no values or instructions. */
+      case MODULE_CODE_GUIDLIST:
       case MODULE_CODE_GCNAME:
          break;
       default:
