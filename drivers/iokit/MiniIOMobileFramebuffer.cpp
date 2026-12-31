@@ -3375,13 +3375,13 @@ publishDisplayNode(void)
 }
 
 /*
- * The graphics accelerator. There is none, but CoreAnimation waits half a minute for a
+ * The graphics accelerator. CoreAnimation waits half a minute for a
  * service of this class to appear before it looks for a GPU at all (once per process). An
  * accelerator without the properties that name its Metal and OpenGL ES drivers is passed
  * over by both, which leaves CoreAnimation with its software renderer, as before.
  *
  * With boot-arg metal=1 the service names our Metal plug-in from the start: MetalPluginName
- * "HakiosMetal", MetalPluginClassName "HakiosMetalDevice" (components/metal/plugin/plugin/HakiosMetalCA.m, installed as
+ * "HakiosMetal", MetalPluginClassName "ArcturusDevice" (graphics/arcturus/runtime/ArcturusEngineCA.m, installed as
  * /System/Library/Extensions/HakiosMetal.bundle), and a program that asks Metal for a device gets
  * ours -- CoreAnimation in backboardd among them, which then draws the screen with the GPU. A user
  * process may also remove the two, or put them back as they were (setProperties below): removing
@@ -3393,7 +3393,7 @@ publishDisplayNode(void)
 /* Metal's step 2 reads exactly these two, in this order, off this service (docs/metal.md 1). */
 #define kAcceleratorPluginNameKey      "MetalPluginName"
 #define kAcceleratorPluginClassNameKey "MetalPluginClassName"
-/* ... and the only values they take here: Arcturus Engine's plug-in (components/metal/plugin).
+/* ... and the only values they take here: Arcturus Engine's plug-in (graphics/arcturus/runtime).
  * Keep kAcceleratorPluginName as "HakiosMetal" so existing flashed system volumes (/System/Library/Extensions/HakiosMetal.bundle)
  * resolve via /hakios/lib/HakiosMetal.bundle -> ArcturusEngine.bundle and instantiate ArcturusDevice. */
 #define kAcceleratorPluginName         "HakiosMetal"
@@ -3529,15 +3529,21 @@ publishAccelerator(IOService * provider)
 	if (accelerator != NULL && accelerator->init() && accelerator->attach(provider)) {
 		accelerator->setName("sgx");
 		accelerator->setProperty("ArcturusEngineVersion", "2.0-arcturus");
-		accelerator->setProperty("ArcturusRenderer", "Adreno 642L Tile-First");
+		/* Discovery precedes the plug-in opening the GPU. Report only
+		 * what the board describes here, leaving the revision and
+		 * rendering mode to the actual Metal device. */
+		const struct hakios_board * board = hakios_board();
+		const char *renderer = board && board->gen7.chip_id ? "Adreno Gen7" :
+		    (board && board->gpu.model ? board->gpu.model : "Adreno");
+		accelerator->setProperty("ArcturusRenderer", renderer);
 		/* (before registerService: whoever finds the service finds it with them) */
 		if (gAcceleratorTakesProperties) {
 			accelerator->setProperty(kAcceleratorPluginNameKey, kAcceleratorPluginName);
 			accelerator->setProperty(kAcceleratorPluginClassNameKey, kAcceleratorPluginClassName);
 			/* the first line to look for in the log of such a boot */
-			IOLog("ArcturusEngine: %s=%u: bound ArcturusDevice via ArcturusEngine.bundle (SM7325 Adreno 642L); "
+			IOLog("ArcturusEngine: %s=%u: advertised ArcturusDevice via " kAcceleratorPluginName ".bundle (%s); "
 			    "user space may remove or restore " kAcceleratorPluginNameKey " and " kAcceleratorPluginClassNameKey "\n",
-			    hasArcturus ? "arcturus" : "metal", metal);
+			    hasArcturus ? "arcturus" : "metal", metal, renderer);
 		}
 		accelerator->registerService();
 	}
