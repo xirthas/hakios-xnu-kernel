@@ -8,6 +8,7 @@
 #include <cerrno>
 #include <cstdio>
 
+#include "arcturus-engine/a6xx.hpp"
 #include "arcturus-engine/gpu.hpp"
 
 namespace arcturus::engine {
@@ -77,7 +78,23 @@ std::unique_ptr<Transport> openKernelGpu(std::string* why) {
         *why = "HakiosGPU would not open: error " + std::to_string(r);
         return nullptr;
     }
-    return std::unique_ptr<Transport>(new KernelGpu(c));
+    // Both the C API and native C++ clients must select the same encoder
+    // before recording any packets. A failed query is not a legacy ID of 0.
+    auto transport = std::make_unique<KernelGpu>(c);
+    MsmParam p{};
+    p.pipe = kPipe3D;
+    p.param = kParamChipId;
+    if (transport->call(kGetParam, &p, sizeof(p)) != 0) {
+        *why = "HakiosGPU did not return a chip ID";
+        return nullptr;
+    }
+    if (!a6xx::selectChip(uint32_t(p.value))) {
+        char text[96];
+        snprintf(text, sizeof(text), "unsupported or conflicting Adreno chip ID %#x", uint32_t(p.value));
+        *why = text;
+        return nullptr;
+    }
+    return transport;
 }
 
 }  // namespace arcturus::engine

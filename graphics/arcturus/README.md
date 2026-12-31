@@ -10,6 +10,20 @@ Arcturus Engine translates high-level graphics and compute workloads directly in
 
 ---
 
+## Device selection
+
+Open the hardware device before compiling programs. The first successful chip
+selection fixes the target for the process, including IR3 worker threads.
+The driver accepts A635 (also used for legacy ID zero) and A730v3
+(`0x07030002`, FD725 in Mesa 25.0.7). Unknown revisions fail at open.
+Both compute and stage caches include the target ID.
+
+On A730v3 the tested path is direct rendering to linear BGRA8 IOSurfaces,
+sampling from a previous pass and compute with storage buffers. GMEM and
+UBWC are disabled on this target. The device test runs through the public
+C ABI with AIR compiled on the phone. System Metal integration needs
+separate testing.
+
 ## Architecture Overview
 
 ```

@@ -381,6 +381,10 @@ void CommandBuffer::stamp(uint32_t slot) {
         keep(profileStamps_);
     }
     const uint64_t at = profileStamps_->gpuAddress() + 8ull * slot;
+    if (a6xx::isA7xx()) {
+        const uint32_t tc = a6xx::CP_SET_THREAD_BR | a6xx::CP_THREAD_CONTROL_0_CONCURRENT_BIN_DISABLE;
+        stream_.packet(a6xx::CP_THREAD_CONTROL, &tc, 1);
+    }
     const uint32_t w[3] = {a6xx::CP_REG_TO_MEM_0_REG(0x0980) | a6xx::CP_REG_TO_MEM_0_CNT(2) | a6xx::CP_REG_TO_MEM_0_64B, uint32_t(at),
                            uint32_t(at >> 32)};
     stream_.packet(a6xx::CP_REG_TO_MEM, w, 3);
@@ -519,6 +523,10 @@ void CommandBuffer::drawStamp(uint32_t slot) {
     }
     const uint64_t at = drawStamps_->gpuAddress() + 8ull * slot;
     stream_.waitForIdle();
+    if (a6xx::isA7xx()) {
+        const uint32_t tc = a6xx::CP_SET_THREAD_BR | a6xx::CP_THREAD_CONTROL_0_CONCURRENT_BIN_DISABLE;
+        stream_.packet(a6xx::CP_THREAD_CONTROL, &tc, 1);
+    }
     const uint32_t w[3] = {a6xx::CP_REG_TO_MEM_0_REG(0x0980) | a6xx::CP_REG_TO_MEM_0_CNT(2) | a6xx::CP_REG_TO_MEM_0_64B, uint32_t(at),
                            uint32_t(at >> 32)};
     stream_.packet(a6xx::CP_REG_TO_MEM, w, 3);
@@ -816,7 +824,8 @@ std::shared_ptr<Buffer> CommandQueue::privateMemory(uint32_t bytes, bool perWave
         uint32_t perFiber = 512;
         while (perFiber < bytes) perFiber *= 2;
         const uint64_t perSp = (uint64_t(perFiber) * kFibersPerSp + 4095) & ~uint64_t(4095);
-        std::shared_ptr<Buffer> b = newBuffer(gpu_, perSp * kSpCores, why);
+        const uint32_t spCores = a6xx::isA7xx() ? a6xx::kNumCcuA730 : kSpCores;
+        std::shared_ptr<Buffer> b = newBuffer(gpu_, perSp * spCores, why);
         if (b == nullptr) return nullptr;
         private_[l].push_back(std::move(b));
         privatePerFiber_[l] = perFiber;

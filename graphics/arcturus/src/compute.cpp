@@ -51,12 +51,28 @@ void loadDirect(pm4::Stream& st, a6xx_state_type type, uint32_t dstOff, uint32_t
 }
 
 void event(pm4::Stream& st, vgt_event_type e) {
+    if (isA7xx()) {
+        uint32_t ev = uint32_t(e);
+        if (e == CACHE_INVALIDATE) ev = A7XX_EV_CACHE_INVALIDATE7;
+        else if (e == PC_CCU_INVALIDATE_COLOR) ev = A7XX_EV_CCU_INVALIDATE_COLOR;
+        else if (e == PC_CCU_INVALIDATE_DEPTH) ev = A7XX_EV_CCU_INVALIDATE_DEPTH;
+        else if (e == LRZ_FLUSH) ev = A7XX_EV_LRZ_FLUSH;
+        else if (e == LABEL) ev = A7XX_EV_LABEL;
+        uint32_t w = eventWrite7_0(ev, false);
+        st.packet(CP_EVENT_WRITE7, &w, 1);
+        return;
+    }
     uint32_t w = eventWrite0(e, false);
     st.packet(CP_EVENT_WRITE, &w, 1);
 }
 
-// an event that writes VALUE to ADDRESS when it has completed: how the GPU says the caches are flushed
 void eventTimestamp(pm4::Stream& st, vgt_event_type e, uint64_t address, uint32_t value, bool timestampBit) {
+    if (isA7xx()) {
+        const uint32_t ev = (e == RB_DONE_TS) ? A7XX_EV_RB_DONE_TS : A7XX_EV_CACHE_CLEAN;
+        uint32_t w[4] = {eventWrite7_0(ev, true), uint32_t(address), uint32_t(address >> 32), value};
+        st.packet(CP_EVENT_WRITE7, w, 4);
+        return;
+    }
     uint32_t w[4] = {eventWrite0(e, timestampBit), uint32_t(address), uint32_t(address >> 32), value};
     st.packet(CP_EVENT_WRITE, w, 4);
 }
@@ -465,27 +481,45 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
     }
 
     // --- nothing is refused from here on: the stream, in computerator's order ---
+    const bool a7 = isA7xx();
     if (o.prelude) {
+        if (a7) {
+            const uint32_t tc = CP_SET_THREAD_BR | CP_THREAD_CONTROL_0_CONCURRENT_BIN_DISABLE;
+            stream.packet(CP_THREAD_CONTROL, &tc, 1);
+            reg(stream, REG_A6XX_SP_PERFCTR_ENABLE, 0x3f);
+            reg(stream, REG_A6XX_SP_DBG_ECO_CNTL, 0x10000000);
+            reg(stream, REG_A6XX_SP_CHICKEN_BITS, 0x00001440);
+            reg(stream, REG_A6XX_TPL1_DBG_ECO_CNTL, 0x01000000);
+            reg(stream, REG_A6XX_TPL1_DBG_ECO_CNTL1, 0x00040724);
+        } else {
+            reg(stream, REG_A6XX_SP_PERFCTR_ENABLE, A6XX_SP_PERFCTR_ENABLE_CS);
+        }
         reg(stream, REG_A6XX_SP_MODE_CONTROL, A6XX_SP_MODE_CONTROL_CONSTANT_DEMOTION_ENABLE | A6XX_SP_MODE_CONTROL_ISAMMODE(ISAMMODE_GL));
-        reg(stream, REG_A6XX_SP_PERFCTR_ENABLE, A6XX_SP_PERFCTR_ENABLE_CS);
         reg(stream, REG_A6XX_SP_FLOAT_CNTL, 0);
     }
     if (o.tpState) {
-        // the TP's own copy of ISAMMODE (isaml's coordinate convention depends on it, and SP_MODE_CONTROL's copy above is
-        // not it: Gallium writes both, fd6_emit.cc:977-981), and the border colour table both TP base registers read for
-        // a CLAMP_TO_BORDER sampler (fd6_emit.cc:1035-1038): entry 0 of it, zeros, is in the dispatch's own table
         reg(stream, REG_A6XX_SP_TP_MODE_CNTL, spTpModeCntl());
         reg64(stream, REG_A6XX_SP_TP_BORDER_COLOR_BASE_ADDR, table + kTableBorderColorAt);
         reg64(stream, REG_A6XX_SP_PS_TP_BORDER_COLOR_BASE_ADDR, table + kTableBorderColorAt);
     }
-    if (o.invalidateCmd) {
-        // whatever state loads are still queued for any stage are dropped before the new program's
-        reg(stream, REG_A6XX_HLSQ_INVALIDATE_CMD,
-            A6XX_HLSQ_INVALIDATE_CMD_VS_STATE | A6XX_HLSQ_INVALIDATE_CMD_HS_STATE | A6XX_HLSQ_INVALIDATE_CMD_DS_STATE |
-                A6XX_HLSQ_INVALIDATE_CMD_GS_STATE | A6XX_HLSQ_INVALIDATE_CMD_FS_STATE | A6XX_HLSQ_INVALIDATE_CMD_CS_STATE |
-                A6XX_HLSQ_INVALIDATE_CMD_CS_IBO | A6XX_HLSQ_INVALIDATE_CMD_GFX_IBO);
+    if (a7 && o.invalidate) {
+        // On A7XX, A7XX_EV_CACHE_CLEAN at the tail of a prior dispatch only cleans dirty lines and
+        // leaves clean UCHE lines resident. Recycled slab/table addresses (IBO/TEX/SAMPLER/UBO
+        // descriptors) would otherwise hit stale UCHE entries during CP_LOAD_STATE6_FRAG(SS6_INDIRECT)
+        // below. Invalidate UCHE before HLSQ_INVALIDATE_CMD and all indirect loads (matching render.cpp).
+        uint32_t u40 = eventWrite7_0(A7XX_EV_UNK_40, false);
+        stream.packet(CP_EVENT_WRITE7, &u40, 1);
+        event(stream, CACHE_INVALIDATE);
+        stream.waitForIdle();
     }
-    reg(stream, REG_A6XX_HLSQ_CS_CNTL, hlsqCsCntl(k.constlen));
+    if (o.invalidateCmd) {
+        reg(stream, a7 ? REG_A7XX_HLSQ_INVALIDATE_CMD : REG_A6XX_HLSQ_INVALIDATE_CMD,
+            a7 ? hlsqInvalidateCmdAllA7xx()
+               : (A6XX_HLSQ_INVALIDATE_CMD_VS_STATE | A6XX_HLSQ_INVALIDATE_CMD_HS_STATE | A6XX_HLSQ_INVALIDATE_CMD_DS_STATE |
+                  A6XX_HLSQ_INVALIDATE_CMD_GS_STATE | A6XX_HLSQ_INVALIDATE_CMD_FS_STATE | A6XX_HLSQ_INVALIDATE_CMD_CS_STATE |
+                  A6XX_HLSQ_INVALIDATE_CMD_CS_IBO | A6XX_HLSQ_INVALIDATE_CMD_GFX_IBO));
+    }
+    reg(stream, a7 ? REG_A7XX_HLSQ_CS_CNTL : REG_A6XX_HLSQ_CS_CNTL, hlsqCsCntl(k.constlen));
     {
         // NTEX ir3's num_samp, as Gallium writes it; NSAMP the same while it fits its 5 bits, which is every kernel with
         // 16 textures or fewer. Past them (ir3 counts each image at its Metal index on top of the textures:
@@ -498,7 +532,9 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
                 if (k.samplerMask >> i & 1) nsamp = i + 1;
             nsamp = std::min(nsamp, 31u);
         }
-        uint32_t v[2] = {spCsConfig(nibo, k.numSamp, nsamp), k.instrlen};   // SP_CS_CONFIG, SP_CS_INSTRLEN
+        uint32_t cfg = spCsConfig(nibo, k.numSamp, nsamp);
+        if (a7 && nibo != 0) cfg |= A6XX_SP_CS_CONFIG_BINDLESS_IBO;
+        uint32_t v[2] = {cfg, k.instrlen};   // SP_CS_CONFIG, SP_CS_INSTRLEN
         stream.registers(REG_A6XX_SP_CS_CONFIG, v, 2);
     }
     reg(stream, REG_A6XX_SP_CS_CTRL_REG0,
@@ -507,14 +543,20 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
     // the HLSQ the real size where computerator writes 1, and the one that is right when they disagree is not measured
     uint32_t ctrl1 = spCsCtrlReg1(shared, k.constlen);
     reg(stream, REG_A6XX_SP_CS_CTRL_REG1, ctrl1);
-    if (o.hlsqCopies) {
-        reg(stream, REG_A6XX_HLSQ_CS_CTRL_REG1, ctrl1);
-    }
-    {
-        uint32_t v[2] = {csCntl0(k.workGroupIdRegid, k.localIdRegid), csCntl1(threadsize)};
-        stream.registers(REG_A6XX_HLSQ_CS_CNTL_0, v, 2);   // HLSQ_CS_CNTL_0, HLSQ_CS_CNTL_1
+    if (a7) {
+        reg(stream, REG_A7XX_HLSQ_CS_CNTL_1, hlsqCsCntl1A7xx(threadsize, local[1]));
+        reg(stream, REG_A7XX_HLSQ_FS_CNTL_0, hlsqFsCntl0(THREAD64, false));
+        reg(stream, REG_A6XX_SP_CS_CNTL_0, csCntl0(k.workGroupIdRegid, k.localIdRegid));
+        reg(stream, REG_A6XX_SP_CS_CNTL_1, spCsCntl1A7xx(threadsize));
+        reg(stream, REG_A7XX_SP_CS_UNKNOWN_A9BE, 0);
+    } else {
         if (o.hlsqCopies) {
-            stream.registers(REG_A6XX_SP_CS_CNTL_0, v, 2); // SP_CS_CNTL_0, SP_CS_CNTL_1 (has_lpac)
+            reg(stream, REG_A6XX_HLSQ_CS_CTRL_REG1, ctrl1);
+        }
+        uint32_t v[2] = {csCntl0(k.workGroupIdRegid, k.localIdRegid), csCntl1(threadsize)};
+        stream.registers(REG_A6XX_HLSQ_CS_CNTL_0, v, 2);
+        if (o.hlsqCopies) {
+            stream.registers(REG_A6XX_SP_CS_CNTL_0, v, 2);
         }
     }
     {
@@ -532,7 +574,11 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
         stream.registers(REG_A6XX_SP_CS_PVT_MEM_PARAM, v, 4);
         reg(stream, REG_A6XX_SP_CS_PVT_MEM_HW_STACK_OFFSET, 0);
     }
-    loadIndirect(stream, ST6_SHADER, 0, std::min({k.instrlen, kInstrCacheSize, o.preloadCap != 0 ? o.preloadCap : kInstrCacheSize}), program);
+    if (a7) {
+        reg(stream, REG_A7XX_SP_CS_VGPR_CONFIG, 0);
+    } else {
+        loadIndirect(stream, ST6_SHADER, 0, std::min({k.instrlen, kInstrCacheSize, o.preloadCap != 0 ? o.preloadCap : kInstrCacheSize}), program);
+    }
     if (immUnits != 0) {
         loadDirect(stream, ST6_CONSTANTS, k.immediatesOffsetVec4, immUnits, imm.data(), uint32_t(imm.size()));
     }
@@ -550,9 +596,18 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
         loadDirect(stream, ST6_UBO, 0, uint32_t(ubos.size() / 2), ubos.data(), uint32_t(ubos.size()));
     }
     if (nibo != 0) {
-        loadIndirect(stream, ST6_IBO, 0, nibo, table + kTableIbosAt);
-        reg64(stream, REG_A6XX_SP_CS_IBO, table + kTableIbosAt);
-        reg(stream, REG_A6XX_SP_CS_IBO_COUNT, nibo);
+        if (a7) {
+            // A7XX removed non-bindless SP_CS_IBO (0xa9f2 is SP_CS_BINDLESS_BASE[5]).
+            // Use bindless descriptor set 0 at SP_CS_BINDLESS_BASE[0] (0xa9e8), matching Mesa fd6/turnip.
+            reg64(stream, REG_A6XX_SP_CS_BINDLESS_BASE_0, (table + kTableIbosAt) | A6XX_BINDLESS_DESCRIPTOR_64B);
+            uint32_t w[3] = {loadState6_0(0, ST6_IBO, SS6_BINDLESS, SB6_CS_SHADER, nibo), 0, 0};
+            stream.packet(CP_LOAD_STATE6_FRAG, w, 3);
+            reg(stream, REG_A6XX_SP_CS_IBO_COUNT, 0);
+        } else {
+            loadIndirect(stream, ST6_IBO, 0, nibo, table + kTableIbosAt);
+            reg64(stream, REG_A6XX_SP_CS_IBO, table + kTableIbosAt);
+            reg(stream, REG_A6XX_SP_CS_IBO_COUNT, nibo);
+        }
     }
     if (numTex != 0 && o.texState) {
         // Gallium's CS_TEX group, in its order (fd6_texture.cc:593-687): the samplers, their pointer, the textures, their
@@ -600,9 +655,12 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
     }
     {
         uint32_t v[7] = {ndrange0(3, local[0], local[1], local[2]), local[0] * groups[0], 0, local[1] * groups[1], 0, local[2] * groups[2], 0};
-        stream.registers(REG_A6XX_HLSQ_CS_NDRANGE_0, v, 7);
+        stream.registers(a7 ? REG_A7XX_HLSQ_CS_NDRANGE_0 : REG_A6XX_HLSQ_CS_NDRANGE_0, v, 7);
         uint32_t ones[3] = {1, 1, 1};
-        stream.registers(REG_A6XX_HLSQ_CS_KERNEL_GROUP_X, ones, 3);
+        stream.registers(a7 ? REG_A7XX_HLSQ_CS_KERNEL_GROUP_X : REG_A6XX_HLSQ_CS_KERNEL_GROUP_X, ones, 3);
+        if (a7) {
+            reg(stream, REG_A7XX_HLSQ_CS_LAST_LOCAL_SIZE, ndrange0(0, local[0], local[1], local[2]));
+        }
     }
     // A program longer than the instruction cache is fetched from memory as it runs, and that fetch is bounds-checked
     // against SP_FS_INSTRLEN of the other register context instead of SP_CS_INSTRLEN (Mesa issue 5892, MR 19023: "affects
@@ -636,6 +694,12 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
         if (o.tailCacheFlush) {
             eventTimestamp(stream, CACHE_FLUSH_TS, ts + 4, 2, o.tailTimestampBit);
             waitForWordAtLeast(stream, ts + 4, 2);
+            if (a7) {
+                uint32_t u40 = eventWrite7_0(A7XX_EV_UNK_40, false);
+                stream.packet(CP_EVENT_WRITE7, &u40, 1);
+                event(stream, CACHE_INVALIDATE);
+                stream.waitForIdle();
+            }
         }
     }
     return true;

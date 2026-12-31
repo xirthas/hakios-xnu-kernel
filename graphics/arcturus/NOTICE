@@ -29,3 +29,9 @@ Values are facts and carry no licence; where a comment reproduces Mesa's wording
 
 The shader kernels under tools/kernels/ and tests/fixtures/ are this project's own, written here; none is Apple's,
 and no file of Apple's is an input to anything in this repository.
+
+The A7xx command encoding and IR3 bindless lowering are adapted from the
+MIT-licensed Vermeer Arcturus changes (copyright 2025-2026 the HakiOS authors):
+https://github.com/akusind672-del/hakios-vermeer/tree/ee3ededf66461cf3d9e588b6598bc189a8b74b6f/graphics/arcturus
+The chip selection and direct-rendering state here target A730v3, using
+Mesa 25.0.7's FD725 entry and a730_magic_regs.

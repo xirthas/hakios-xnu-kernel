@@ -128,19 +128,21 @@ namespace {
 // one thread compiles is what the same compilation alone makes: sweep -j compares them word for word.
 struct ThreadCompiler {
     ir3_compiler* compiler = nullptr;
-    ThreadCompiler() {
+    uint32_t chip = 0;
+    ThreadCompiler() { glsl_type_singleton_init_or_ref(); }
+    void target(uint32_t next) {
+        if (next == chip) return;
+        if (compiler != nullptr) ir3_compiler_destroy(compiler);
+        chip = next;
         fd_dev_id id{};
         id.gpu_id = 0;
-        id.chip_id = a6xx::kChipId;
+        id.chip_id = chip;
         // A framebuffer fetch (nir_texop_txf_ms_fb) through the FS's own texture table, at the slot after its last
         // texture, as turnip has it (tu_device.cc: -1): the zero default would make it a bindless read of descriptor
         // set 0, which this driver never binds
         ir3_compiler_options options{};
         options.bindless_fb_read_descriptor = -1;
         options.disable_cache = true;
-        // the GLSL type cache, which ir3 uses for the driver UBOs' types (get_driver_ubo_type: a module's constant table
-        // is read through one); a reference for each compiler, given back with it
-        glsl_type_singleton_init_or_ref();
         compiler = ir3_compiler_create(nullptr, &id, fd_dev_info_raw(&id), &options);
     }
     ~ThreadCompiler() {
@@ -151,6 +153,8 @@ struct ThreadCompiler {
 
 ir3_compiler* theCompiler() {
     thread_local ThreadCompiler mine;   // (made at a thread's first compilation, gone with the thread)
+    // A worker can have compiled offline fixtures before the device opened.
+    mine.target(a6xx::activeChipId());
     return mine.compiler;
 }
 
@@ -933,6 +937,41 @@ bool lowerUclz(nir_builder* b, nir_instr* instr, void*) {
     return true;
 }
 
+bool lowerComputeIboToBindless(nir_builder* b, nir_intrinsic_instr* intr, void*) {
+    unsigned bufferSrc = 0;
+    bool isImage = false;
+    switch (intr->intrinsic) {
+    case nir_intrinsic_load_ssbo:
+    case nir_intrinsic_ssbo_atomic:
+    case nir_intrinsic_ssbo_atomic_swap:
+    case nir_intrinsic_get_ssbo_size:
+        bufferSrc = 0;
+        break;
+    case nir_intrinsic_store_ssbo:
+        bufferSrc = 1;
+        break;
+    case nir_intrinsic_image_load:
+    case nir_intrinsic_image_store:
+    case nir_intrinsic_image_atomic:
+    case nir_intrinsic_image_atomic_swap:
+    case nir_intrinsic_image_size:
+    case nir_intrinsic_image_samples:
+        bufferSrc = 0;
+        isImage = true;
+        break;
+    default:
+        return false;
+    }
+    b->cursor = nir_before_instr(&intr->instr);
+    nir_def* src = intr->src[bufferSrc].ssa;
+    if (isImage && b->shader->info.num_ssbos != 0) {
+        src = nir_iadd_imm(b, src, b->shader->info.num_ssbos);
+    }
+    nir_def* bindless = nir_bindless_resource_ir3(b, 32, src, 0);
+    nir_src_rewrite(&intr->src[bufferSrc], bindless);
+    return true;
+}
+
 bool lowerHalfDerivative(nir_builder* b, nir_intrinsic_instr* intr, void*) {
     switch (intr->intrinsic) {
     case nir_intrinsic_ddx: case nir_intrinsic_ddx_fine: case nir_intrinsic_ddx_coarse:
@@ -1099,6 +1138,11 @@ bool compileVariant(Translation& t, PassOrder order, std::string* why) {
         nir_lower_io(nir, nir_variable_mode(nir_var_shader_in | nir_var_shader_out), ir3_glsl_type_size,
                      nir_lower_io_use_interpolated_input_intrinsics);
     }
+    if (order == PassOrder::kCompute && a6xx::isA7xx()) {
+        // On Adreno 7xx, non-bindless SP_CS_IBO (0xa9f2) overlaps SP_CS_BINDLESS_BASE[5].
+        // Lower compute SSBO/image ops to bindless descriptor set 0 (matching Mesa fd6).
+        nir_shader_intrinsics_pass(nir, lowerComputeIboToBindless, nir_metadata_control_flow, nullptr);
+    }
     ir3_shader_nir_options nirOptions{};
     nir_shader_intrinsics_pass(nir, lowerHalfDerivative, nir_metadata_control_flow, nullptr);
     nir_shader_instructions_pass(nir, lowerUclz, nir_metadata_control_flow, nullptr);
@@ -1264,7 +1308,7 @@ bool fillKernel(Translation& t, const KernelHome& out, uint32_t highestSampler, 
     k.words = out.words.data();
     k.numWords = uint32_t(out.words.size());
     k.instrlen = v->instrlen;
-    k.constlen = v->constlen;
+    k.constlen = (a6xx::isA7xx() && v->type == MESA_SHADER_FRAGMENT && v->constlen == 0) ? 1u : v->constlen;
     k.maxReg = v->info.max_reg;
     k.maxHalfReg = v->info.max_half_reg;
     k.doubleThreadsize = v->info.double_threadsize;
@@ -1500,7 +1544,7 @@ bool hasCompiler() { return theCompiler() != nullptr; }
 
 std::unique_ptr<CompiledKernel> compileAirOnce(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants) {
     if (theCompiler() == nullptr) {
-        refuse(why, "ir3 has no compiler for chip 0x06030500");
+        refuse(why, "ir3 has no compiler for the selected GPU");
         return nullptr;
     }
     Translation t;
@@ -1632,6 +1676,9 @@ std::string stageCacheName(const void* bitcode, size_t size, const FunctionConst
     const uint32_t layout[3] = {uint32_t(sizeof(Stage)), uint32_t(sizeof(Kernel)), iboBase};
     mix(kCacheBuild, strlen(kCacheBuild));
     mix(layout, sizeof(layout));
+    // An AIR program can yield different instructions and descriptors on another GPU.
+    const uint32_t chip = a6xx::activeChipId();
+    mix(&chip, sizeof(chip));
     mix(bitcode, size);
     // (a multisample target's fetch is another stage; a single-sample one's name is as it always was)
     if (fbSamples > 1) {
@@ -1795,7 +1842,7 @@ std::string stageCacheFileName(const void* bitcode, size_t size, const FunctionC
 
 bool knownBufferControlBytes(const void* bitcode, size_t size, const FunctionConstants& constants, uint32_t binding, size_t length,
                              std::vector<uint8_t>* mask, std::string* why) {
-    if (theCompiler() == nullptr) return refuse(why, "ir3 has no compiler for chip 0x06030500");
+    if (theCompiler() == nullptr) return refuse(why, "ir3 has no compiler for the selected GPU");
     // the function's NIR as a specialisation starts from (the kept translation of the module), nothing folded
     KnownBuffer none;
     none.binding = binding;
@@ -2011,7 +2058,7 @@ std::unique_ptr<CompiledStage> compileStageCached(const void* bitcode, size_t si
 std::unique_ptr<CompiledStage> compileStage(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants, uint32_t iboBase,
                                            const KnownBuffer* known, uint32_t fbSamples) {
     if (theCompiler() == nullptr) {
-        refuse(why, "ir3 has no compiler for chip 0x06030500");
+        refuse(why, "ir3 has no compiler for the selected GPU");
         return nullptr;
     }
     // (said as it returns, found or compiled: the boot screen's bar)
@@ -2087,6 +2134,9 @@ std::string kernelCacheName(const void* bitcode, size_t size, const FunctionCons
     const uint32_t layout[2] = {uint32_t(sizeof(CompiledKernel)), uint32_t(sizeof(Kernel))};
     mix(kCacheBuild, strlen(kCacheBuild));
     mix(layout, sizeof(layout));
+    // An AIR program can yield different instructions and descriptors on another GPU.
+    const uint32_t chip = a6xx::activeChipId();
+    mix(&chip, sizeof(chip));
     mix(bitcode, size);
     for (const FunctionConstant& c : constants) {
         mix(&c.index, sizeof(c.index));
@@ -2280,7 +2330,7 @@ std::unique_ptr<CompiledKernel> lookupKernelCached(const std::string& name) {
 
 std::unique_ptr<CompiledKernel> compileAir(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants) {
     if (theCompiler() == nullptr) {
-        refuse(why, "ir3 has no compiler for chip 0x06030500");
+        refuse(why, "ir3 has no compiler for the selected GPU");
         return nullptr;
     }
     const std::string name = kernelCacheName(bitcode, size, constants, tStageIn);

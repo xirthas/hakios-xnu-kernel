@@ -478,6 +478,11 @@ std::shared_ptr<Texture> Texture::make(Gpu& gpu, const TextureDesc& desc, std::s
         return nullptr;
     }
     if (desc.compressed) {
+        // Gen7 needs matching flag-buffer and cache controls before using UBWC.
+        if (a6xx::isA7xx()) {
+            refuse(why, "Gen7 uses linear textures");
+            return nullptr;
+        }
         // UBWC as Mesa lays it out for this chip (fdl6_layout with the tile mode and UBWC asked for, as turnip asks when
         // an image is optimal): the flag buffer first, then the tiled data, at offsets fdl gives
 #ifdef ARCTURUS_ENGINE_MESA

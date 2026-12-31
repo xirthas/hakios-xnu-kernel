@@ -19,6 +19,7 @@
 // descriptors, the compute values, the batch-start table, then the render path's registers and values.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 
 namespace arcturus::engine::a6xx {
@@ -4519,5 +4520,261 @@ constexpr void uboDescriptor(uint64_t address, uint32_t sizeVec4, uint32_t out[2
     out[0] = uint32_t(address);
     out[1] = uint32_t(address >> 32) | A6XX_UBO_1_SIZE(sizeVec4);
 }
+
+// A730v3 (FD725 in Mesa 25.0.7). The first hardware device fixes the target
+// for the process: worker threads compile AIR without a device parameter.
+// Unknown Gen7 IDs must not inherit these CCU sizes or static register values.
+inline constexpr uint32_t kChipIdA730 = 0x07030002;
+inline constexpr uint32_t kNumCcuA730 = 4;
+inline constexpr uint32_t kSysmemPerCcuDepthCacheSizeA730 = 256 * 1024;
+inline std::atomic<uint32_t> selectedChip{0};
+inline uint32_t activeChipId() {
+    const uint32_t chip = selectedChip.load(std::memory_order_relaxed);
+    return chip == 0 ? kChipId : chip;
+}
+inline bool isA7xx() { return activeChipId() == kChipIdA730; }
+inline bool selectChip(uint32_t chip) {
+    if (chip == 0) chip = kChipId; // legacy A635 kernels
+    if (chip != kChipId && chip != kChipIdA730) return false;
+    uint32_t previous = 0;
+    return selectedChip.compare_exchange_strong(previous, chip) || previous == chip;
+}
+
+// PM4 packets & events on A7XX
+inline constexpr uint32_t CP_THREAD_CONTROL = 0x17;
+inline constexpr uint32_t CP_EVENT_WRITE7 = 0x46;
+inline constexpr uint32_t CP_SET_PSEUDO_REG = 0x56;
+inline constexpr uint32_t CP_SET_THREAD_BR = 1;
+inline constexpr uint32_t CP_THREAD_CONTROL_0_CONCURRENT_BIN_DISABLE = 0x08000000;
+inline constexpr uint32_t CP_EVENT_WRITE7_0_WRITE_ENABLED = 0x08000000;
+
+// A7XX vgt_event_type numbers (adreno_pm4.xml.h)
+inline constexpr uint32_t A7XX_EV_ZPASS_DONE = 21;
+inline constexpr uint32_t A7XX_EV_RB_DONE_TS = 22;
+inline constexpr uint32_t A7XX_EV_CCU_INVALIDATE_DEPTH = 24;
+inline constexpr uint32_t A7XX_EV_CCU_INVALIDATE_COLOR = 25;
+inline constexpr uint32_t A7XX_EV_CCU_RESOLVE_CLEAN = 26;
+inline constexpr uint32_t A7XX_EV_CCU_CLEAN_DEPTH = 32;
+inline constexpr uint32_t A7XX_EV_CCU_CLEAN_COLOR = 33;
+inline constexpr uint32_t A7XX_EV_LRZ_FLUSH = 38;
+inline constexpr uint32_t A7XX_EV_UNK_40 = 40;
+inline constexpr uint32_t A7XX_EV_CACHE_CLEAN = 49;
+inline constexpr uint32_t A7XX_EV_CACHE_INVALIDATE7 = 51;
+inline constexpr uint32_t A7XX_EV_LABEL = 63;
+
+constexpr uint32_t eventWrite7_0(uint32_t ev, bool writeEnabled) {
+    return (ev & 0xffu) | (writeEnabled ? CP_EVENT_WRITE7_0_WRITE_ENABLED : 0u);
+}
+
+// Moved & new A7XX register offsets (Mesa 25.0.7 a6xx.xml.h)
+inline constexpr uint32_t REG_A6XX_UCHE_CACHE_WAYS = 0x0e17;
+inline constexpr uint32_t REG_A6XX_TPL1_DBG_ECO_CNTL1 = 0xb602;
+inline constexpr uint32_t REG_A6XX_PC_DBG_ECO_CNTL = 0x9e00;
+inline constexpr uint32_t REG_A6XX_TPL1_BICUBIC_WEIGHTS_TABLE_0 = 0xb608;
+inline constexpr uint32_t REG_A6XX_RB_FSR_CONFIG = 0x88f4;
+
+inline constexpr uint32_t REG_A7XX_RB_UNKNOWN_8812 = 0x8812;
+inline constexpr uint32_t REG_A7XX_RB_BLIT_CLEAR_MODE = 0x88e4;
+inline constexpr uint32_t REG_A7XX_RB_CCU_CNTL2 = 0x88e5;
+inline constexpr uint32_t REG_A7XX_RB_UNKNOWN_8E06 = 0x8e06;
+inline constexpr uint32_t REG_A7XX_RB_UNKNOWN_8E09 = 0x8e09;
+inline constexpr uint32_t REG_A7XX_GRAS_UNKNOWN_8007 = 0x8007;
+inline constexpr uint32_t REG_A7XX_GRAS_FSR_CONFIG = 0x80f4;
+inline constexpr uint32_t REG_A7XX_GRAS_LRZ_CNTL2 = 0x810b;
+inline constexpr uint32_t REG_A7XX_GRAS_LRZ_DEPTH_BUFFER_INFO = 0x8113;
+inline constexpr uint32_t REG_A7XX_GRAS_SU_RENDER_CNTL = 0x8116;
+
+inline constexpr uint32_t REG_A7XX_PC_RASTER_CNTL = 0x9107;
+inline constexpr uint32_t REG_A7XX_VPC_PRIMITIVE_CNTL_0 = 0x9109;
+inline constexpr uint32_t REG_A7XX_VPC_PRIMITIVE_CNTL_5 = 0x910a;
+inline constexpr uint32_t REG_A7XX_VPC_MULTIVIEW_MASK = 0x910b;
+inline constexpr uint32_t REG_A7XX_VPC_MULTIVIEW_CNTL = 0x910c;
+inline constexpr uint32_t REG_A7XX_VPC_POLYGON_MODE2 = 0x9307;
+inline constexpr uint32_t REG_A7XX_PC_RASTER_CNTL_V2 = 0x9317;
+inline constexpr uint32_t REG_A7XX_PC_POLYGON_MODE = 0x9809;
+inline constexpr uint32_t REG_A7XX_PC_TESS_PARAM_SIZE = 0x9885;
+inline constexpr uint32_t REG_A7XX_PC_TESS_FACTOR_SIZE = 0x9886;
+
+inline constexpr uint32_t REG_A7XX_HLSQ_VS_CNTL = 0xa827;
+inline constexpr uint32_t REG_A7XX_SP_VS_VGPR_CONFIG = 0xa82d;
+inline constexpr uint32_t REG_A7XX_HLSQ_HS_CNTL = 0xa83f;
+inline constexpr uint32_t REG_A7XX_HLSQ_DS_CNTL = 0xa867;
+inline constexpr uint32_t REG_A7XX_HLSQ_GS_CNTL = 0xa898;
+inline constexpr uint32_t REG_A7XX_HLSQ_FS_UNKNOWN_A9AA = 0xa9aa;
+inline constexpr uint32_t REG_A7XX_SP_DITHER_CNTL = 0xa9ac;
+inline constexpr uint32_t REG_A7XX_SP_FSR_CONFIG = 0xa9ad;
+inline constexpr uint32_t REG_A7XX_HLSQ_UNKNOWN_A9AE = 0xa9ae;
+inline constexpr uint32_t REG_A7XX_SP_CS_UNKNOWN_A9BE = 0xa9be;
+inline constexpr uint32_t REG_A7XX_SP_2D_DST_FORMAT = 0xa9bf;
+inline constexpr uint32_t REG_A7XX_SP_CS_VGPR_CONFIG = 0xa9c5;
+inline constexpr uint32_t REG_A6XX_SP_CS_BINDLESS_BASE_0 = 0xa9e8;
+inline constexpr uint32_t A6XX_BINDLESS_DESCRIPTOR_64B = 3u;
+inline constexpr uint32_t REG_A7XX_HLSQ_FS_CNTL_0 = 0xa9c6;
+inline constexpr uint32_t REG_A7XX_HLSQ_CONTROL_1_REG = 0xa9c7;
+inline constexpr uint32_t REG_A7XX_HLSQ_CONTROL_5_REG = 0xa9cb;
+inline constexpr uint32_t REG_A7XX_HLSQ_CS_CNTL = 0xa9cd;
+inline constexpr uint32_t REG_A7XX_HLSQ_CS_NDRANGE_0 = 0xa9d4;
+inline constexpr uint32_t REG_A7XX_HLSQ_CS_CNTL_1 = 0xa9db;
+inline constexpr uint32_t REG_A7XX_HLSQ_CS_KERNEL_GROUP_X = 0xa9dc;
+inline constexpr uint32_t REG_A7XX_HLSQ_CS_LAST_LOCAL_SIZE = 0xa9df;
+inline constexpr uint32_t REG_A7XX_SP_FS_VGPR_CONFIG = 0xaa01;
+inline constexpr uint32_t REG_A7XX_SP_PS_ALIASED_COMPONENTS_CONTROL = 0xaa02;
+inline constexpr uint32_t REG_A7XX_SP_PS_ALIASED_COMPONENTS = 0xaa03;
+inline constexpr uint32_t REG_A7XX_HLSQ_FS_CNTL = 0xab03;
+inline constexpr uint32_t REG_A7XX_HLSQ_INVALIDATE_CMD = 0xab1f;
+inline constexpr uint32_t REG_A7XX_SP_WINDOW_OFFSET = 0xab21;
+inline constexpr uint32_t REG_A7XX_SP_PS_2D_SRC_INFO = 0xb2c0;
+inline constexpr uint32_t REG_A7XX_SP_PS_2D_SRC_FLAGS = 0xb2ca;
+inline constexpr uint32_t REG_A7XX_SP_PS_2D_WINDOW_OFFSET = 0xb2d1;
+inline constexpr uint32_t REG_A7XX_TPL1_2D_SRC_CNTL = 0xb2d2;
+
+// A7XX bitfields & helpers
+inline constexpr uint32_t A7XX_RB_MRT_BUF_INFO_LOSSLESSCOMPEN = 0x00000800;
+inline constexpr uint32_t A7XX_RB_DEPTH_BUFFER_INFO_TILEMODE__SHIFT = 5;
+inline constexpr uint32_t A7XX_RB_DEPTH_BUFFER_INFO_TILEMODE__MASK = 0x00000060;
+inline constexpr uint32_t A7XX_RB_STENCIL_INFO_TILEMODE__SHIFT = 2;
+inline constexpr uint32_t A7XX_RB_STENCIL_INFO_TILEMODE__MASK = 0x0000000c;
+inline constexpr uint32_t A7XX_TPL1_2D_SRC_CNTL_TYPE__SHIFT = 29;
+inline constexpr uint32_t A7XX_TPL1_2D_SRC_CNTL_TYPE__MASK = 0xe0000000;
+inline constexpr uint32_t A7XX_SP_FS_PREFETCH_CNTL_CONSTSLOTID4COORD__SHIFT = 16;
+inline constexpr uint32_t A7XX_SP_FS_PREFETCH_CNTL_CONSTSLOTID4COORD__MASK = 0x01ff0000;
+inline constexpr uint32_t A7XX_SP_CS_CNTL_1_THREADSIZE__SHIFT = 8;
+inline constexpr uint32_t A7XX_SP_CS_CNTL_1_THREADSIZE__MASK = 0x00000100;
+inline constexpr uint32_t A7XX_SP_CS_CNTL_1_WORKITEMRASTORDER_TILED = 0x00008000;
+inline constexpr uint32_t A7XX_HLSQ_CS_CNTL_1_WORKGROUPRASTORDERZFIRSTEN = 0x00000800;
+inline constexpr uint32_t A7XX_HLSQ_UNKNOWN_A9AE_UNK8 = 0x00000100;
+inline constexpr uint32_t A7XX_HLSQ_UNKNOWN_A9AE_UNK9 = 0x00000200;
+
+constexpr uint32_t A7XX_RB_DEPTH_BUFFER_INFO_TILEMODE(a6xx_tile_mode v) {
+    return field(v, A7XX_RB_DEPTH_BUFFER_INFO_TILEMODE__SHIFT, A7XX_RB_DEPTH_BUFFER_INFO_TILEMODE__MASK);
+}
+constexpr uint32_t A7XX_RB_STENCIL_INFO_TILEMODE(a6xx_tile_mode v) {
+    return field(v, A7XX_RB_STENCIL_INFO_TILEMODE__SHIFT, A7XX_RB_STENCIL_INFO_TILEMODE__MASK);
+}
+constexpr uint32_t tpl12dSrcCntl2D() {
+    return field(A6XX_TEX_2D, A7XX_TPL1_2D_SRC_CNTL_TYPE__SHIFT, A7XX_TPL1_2D_SRC_CNTL_TYPE__MASK);
+}
+constexpr uint32_t sp2dSrcPitchA7xx(uint32_t pitchBytes) {
+    return (pitchBytes << 3) & 0x00fffff8u;
+}
+constexpr uint32_t hlsqInvalidateCmdAllA7xx() {
+    return A6XX_HLSQ_INVALIDATE_CMD_VS_STATE | A6XX_HLSQ_INVALIDATE_CMD_HS_STATE | A6XX_HLSQ_INVALIDATE_CMD_DS_STATE |
+           A6XX_HLSQ_INVALIDATE_CMD_GS_STATE | A6XX_HLSQ_INVALIDATE_CMD_FS_STATE | A6XX_HLSQ_INVALIDATE_CMD_CS_STATE |
+           A6XX_HLSQ_INVALIDATE_CMD_CS_IBO | A6XX_HLSQ_INVALIDATE_CMD_GFX_IBO |
+           (0xffu << 9) | (0xffu << 17);
+}
+constexpr uint32_t rbCcuCntlStaticA7xx() { return 0x68u; }
+constexpr uint32_t rbCcuCntl2SysmemA730() {
+    constexpr uint32_t colorOffset = kNumCcuA730 * kSysmemPerCcuDepthCacheSizeA730;  // 0x100000
+    return ((colorOffset >> 21) << 2) | (uint32_t(CCU_CACHE_SIZE_FULL) << 10) |
+           (uint32_t(CCU_CACHE_SIZE_FULL) << 21) | (((colorOffset & 0x1fffffu) >> 12) << 23);
+}
+constexpr uint32_t binControlSysmemA7xx(bool lrzFeedback) {
+    return lrzFeedback ? A6XX_GRAS_BIN_CONTROL_LRZ_FEEDBACK_ZMODE_MASK(a6xx_lrz_feedback_mask(3)) : 0u;
+}
+constexpr uint32_t spCsCntl1A7xx(a6xx_threadsize threadsize) {
+    return (kRegidNone & 0xffu) | field(threadsize, A7XX_SP_CS_CNTL_1_THREADSIZE__SHIFT, A7XX_SP_CS_CNTL_1_THREADSIZE__MASK) |
+           A7XX_SP_CS_CNTL_1_WORKITEMRASTORDER_TILED;
+}
+constexpr uint32_t hlsqCsCntl1A7xx(a6xx_threadsize threadsize, uint32_t localY) {
+    const uint32_t tileHeight = (localY % 8 == 0) ? 3u : (localY % 4 == 0) ? 5u : (localY % 2 == 0) ? 9u : 17u;
+    return (kRegidNone & 0xffu) | field(threadsize, A6XX_HLSQ_CS_CNTL_1_THREADSIZE__SHIFT, A6XX_HLSQ_CS_CNTL_1_THREADSIZE__MASK) |
+           A7XX_HLSQ_CS_CNTL_1_WORKGROUPRASTORDERZFIRSTEN | (4u << 20) | (tileHeight << 26);
+}
+constexpr uint32_t spFsPrefetchCntlA7xx(uint32_t count, bool ijWriteDisable, bool endOfQuad = false) {
+    return spFsPrefetchCntl(count, ijWriteDisable, endOfQuad) |
+           A6XX_SP_FS_PREFETCH_CNTL_CONSTSLOTID(0x1ff) |
+           field(0x1ff, A7XX_SP_FS_PREFETCH_CNTL_CONSTSLOTID4COORD__SHIFT, A7XX_SP_FS_PREFETCH_CNTL_CONSTSLOTID4COORD__MASK);
+}
+inline constexpr uint32_t REG_A6XX_SP_FS_BINDLESS_PREFETCH_CMD = 0xa9a3;
+constexpr uint32_t spFsBindlessPrefetchCmd(uint32_t sampId, uint32_t texId) {
+    return (sampId & 0xffffu) | ((texId & 0xffffu) << 16);
+}
+constexpr uint32_t spFsPrefetchCmdA7xx(uint32_t src, uint32_t /*sampId*/, uint32_t /*texId*/, uint32_t dst, uint32_t wrmask, bool half, uint32_t cmd) {
+    return (src & 0x7fu) | ((dst & 0x3fu) << 13) |
+           ((wrmask & 0xfu) << 19) | (half ? 0x00800000u : 0u) | ((cmd & 0xfu) << 26);
+}
+
+inline constexpr RegWrite kStaticStateA730[] = {
+    {REG_A6XX_RB_CCU_CNTL, rbCcuCntlStaticA7xx()},
+    {REG_A6XX_UCHE_CACHE_WAYS, 0x00840004},
+    {REG_A6XX_TPL1_DBG_ECO_CNTL1, 0x00040724},
+    {0xae08, 0x00002400},
+    {0xae09, 0x00000000},
+    {0xae0a, 0x00000000},
+    {0x0e10, 0x00000000},
+    {0x0e11, 0x00000040},
+    {0xae6c, 0x00008000},
+    {REG_A6XX_PC_DBG_ECO_CNTL, 0x20080000},
+    {0x9e24, 0x21fc7f00},
+    {0xa600, 0x00000000},
+    {0xae06, 0x00000000},
+    {0xae6a, 0x00000000},
+    {0xae6b, 0x00000080},
+    {0xae73, 0x00000000},
+    {0xab02, 0x00000000},
+    {0xab01, 0x00000000},
+    {0xab22, 0x00000000},
+    {0xb310, 0x00000000},
+    {0x8120, 0x09510840},
+    {0x8121, 0x00000a62},
+    {0x8009, 0x00000000},
+    {0x800a, 0x00000000},
+    {0x800b, 0x00000000},
+    {0x800c, 0x00000000},
+    {0x0ce2, 0x00000000},
+    {0x0ce3, 0x00000000},
+    {0x0ce4, 0x00000000},
+    {0x0ce5, 0x00000000},
+    {0x0ce6, 0x00000000},
+    {0x0ce7, 0x00000000},
+    {0x80a7, 0x00000000},
+    {0x8e79, 0x00000000},
+    {0x8899, 0x00000000},
+    {0x88f5, 0x00000000},
+    {0x8c34, 0x00000000},
+    {0x8008, 0x00000000},
+    {REG_A6XX_RB_DBG_ECO_CNTL, 0x00000000},
+    {REG_A6XX_SP_FLOAT_CNTL, 0x00000000},
+    {REG_A6XX_SP_DBG_ECO_CNTL, 0x10000000},
+    {REG_A6XX_SP_PERFCTR_ENABLE, 0x0000003f},
+    {REG_A6XX_TPL1_DBG_ECO_CNTL, 0x01000000},
+    {REG_A6XX_VPC_DBG_ECO_CNTL, 0x02000000},
+    {REG_A6XX_GRAS_DBG_ECO_CNTL, 0x00000800},
+    {REG_A6XX_SP_CHICKEN_BITS, 0x00001440},
+    {REG_A6XX_SP_IBO_COUNT, 0},
+    {REG_A6XX_SP_UNKNOWN_B182, 0},
+    {REG_A6XX_UCHE_UNKNOWN_0E12, 0x03200000},
+    {REG_A6XX_UCHE_CLIENT_PF, 0x00000084},
+    {REG_A6XX_RB_UNKNOWN_8E01, 0x00000000},
+    {REG_A6XX_SP_UNKNOWN_A9A8, 0},
+    {REG_A6XX_SP_MODE_CONTROL, A6XX_SP_MODE_CONTROL_CONSTANT_DEMOTION_ENABLE | A6XX_SP_MODE_CONTROL_ISAMMODE(ISAMMODE_GL)},
+    {REG_A6XX_VFD_ADD_OFFSET, A6XX_VFD_ADD_OFFSET_VERTEX},
+    {REG_A6XX_RB_UNKNOWN_8811, 0x00000010},
+    {REG_A6XX_PC_MODE_CNTL, 0x0000003f},
+    {REG_A6XX_GRAS_UNKNOWN_8110, 0x00000002},
+    {REG_A6XX_RB_UNKNOWN_8818, 0},
+    {REG_A6XX_RB_UNKNOWN_88F0, 0},
+    {REG_A6XX_VPC_POINT_COORD_INVERT, 0},
+    {REG_A6XX_VPC_UNKNOWN_9300, 0},
+    {REG_A6XX_VPC_SO_DISABLE, A6XX_VPC_SO_DISABLE_DISABLE},
+    {REG_A6XX_SP_UNKNOWN_B183, 0},
+    {REG_A6XX_GRAS_UNKNOWN_80AF, 0},
+    {REG_A6XX_VPC_UNKNOWN_9602, 0},
+    {REG_A6XX_PC_UNKNOWN_9E72, 0},
+    {REG_A6XX_SP_TP_MODE_CNTL, spTpModeCntl()},
+    {REG_A7XX_HLSQ_CONTROL_5_REG, 0xfc},
+    {REG_A6XX_VFD_MODE_CNTL, 0},
+    {REG_A6XX_RB_ALPHA_CONTROL, 0},
+    {REG_A6XX_TPL1_BICUBIC_WEIGHTS_TABLE_0, 0x00000000},
+    {REG_A6XX_TPL1_BICUBIC_WEIGHTS_TABLE_0 + 1, 0x3fe05ff4},
+    {REG_A6XX_TPL1_BICUBIC_WEIGHTS_TABLE_0 + 2, 0x3fa0ebee},
+    {REG_A6XX_TPL1_BICUBIC_WEIGHTS_TABLE_0 + 3, 0x3f5193ed},
+    {REG_A6XX_TPL1_BICUBIC_WEIGHTS_TABLE_0 + 4, 0x3f0243f0},
+    {REG_A7XX_PC_TESS_PARAM_SIZE, 128 * 1024},
+    {REG_A7XX_PC_TESS_FACTOR_SIZE, 8 * 1024},
+    {REG_A6XX_SP_FS_CTRL_REG0, 0},
+    {REG_A7XX_HLSQ_VS_CNTL, A6XX_HLSQ_VS_CNTL_CONSTLEN(8) | A6XX_HLSQ_VS_CNTL_ENABLED},
+};
 
 }  // namespace arcturus::engine::a6xx
