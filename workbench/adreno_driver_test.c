@@ -134,7 +134,8 @@ void MiniIOMobileFramebufferShow(const uint8_t *pixels __unused, uint32_t width 
     uint32_t row_bytes __unused) {}
 void MiniIOMobileFramebufferPanel(uint32_t *width, uint32_t *height) { *width = *height = 0; }
 const volatile uint32_t *MiniIOMobileFramebufferTake(uint32_t bytes __unused, uint64_t *physical __unused) { return NULL; }
-void HakiosGPUStart(void) {}
+static unsigned service_starts;
+void HakiosGPUStart(void) { service_starts++; }
 void HakiosGPUStop(void) {}
 /* what the GPU's user clients hold, from BoardGPU.cpp (for the log at a fault): none here */
 int hakios_gpu_memory_report(char *out, size_t room) { if (room > 0) { out[0] = 0; } return 0; }
@@ -841,6 +842,106 @@ gen7_animation(void)
 	CHECK(ring_at == 448 * 6 + 2 - 3, "rectangle submission and wait");
 }
 
+static uint32_t client_ring[RING_WORDS], client_scratch[2048];
+
+/* Model the state after the CP store check. The real CP completes
+ * asynchronously, so the test supplies its RPTR and fence explicitly. */
+static void
+gen7_service(void)
+{
+	static const struct hakios_gen7 profile = { .chip_id = 0x07030002, .min_khz = 220000 };
+	gpu_gen7 = &profile;
+	core_khz = profile.min_khz;
+	smmu.base = g7_smmu = SMMU;
+	smmu_page = 4096;
+	smmu_pages = 16;
+	g7_gmu = GMU;
+	gpu.base = g7_gpu = 0x3d00000;
+	g7_slots = 6;
+	g7_cp = g7_oob = g7_started = true;
+	core_ring.memory = (vm_offset_t)client_ring;
+	core_scratch.memory = (vm_offset_t)client_scratch;
+	client_scratch[0] = ring_at = 22;
+	client_scratch[1024] = 0x1234;
+	*reg(G7_R(0x806)) = ring_at;
+	gpu_start_service();
+	CHECK(hakios_gpu_ready() && service_starts == 1, "service not registered");
+	CHECK(client_scratch[0] == 22 && client_scratch[1024] == 0x1234, "lost RPTR or restore data");
+}
+
+static void
+gen7_client(void)
+{
+	gen7_service();
+	uint64_t value;
+	CHECK(hakios_gpu_parameter(3, &value) && value == 0x07030002, "wrong chip");
+	CHECK(hakios_gpu_parameter(4, &value) && value == 220000000, "wrong frequency");
+	CHECK(hakios_gpu_parameter(2, &value) && value == 2u << 20, "wrong GMEM size");
+	CHECK(hakios_gpu_parameter(0x10, &value) && value == 16, "wrong bank bit");
+	uint64_t addr = hakios_gpu_address(4096);
+	uint32_t words = 4;
+	CHECK(addr && hakios_gpu_map(addr, 0x80000000, true), "IB not mapped");
+	hakios_gpu_mapped();
+	CHECK(!hakios_gpu_submit(&addr, &words, 0) && !hakios_gpu_submit(&addr, &words, RING_WORDS / 4),
+	    "accepted empty or oversized job");
+	unsigned start = ring_at;
+	CHECK(hakios_gpu_submit(&addr, &words, 1) == 1 && !hakios_gpu_done(1), "premature completion");
+	const uint32_t *p = client_ring + start;
+	CHECK(ring_at == start + 31 && p[1] == 0x80000001 && p[3] == 51 &&
+	    ((p[12] >> 16) & 127) == CP_INDIRECT_BUFFER && p[13] == addr && !p[14] && p[15] == words,
+	    "invalid BR submission");
+	CHECK(p[17] == 0x80000001 && p[27] == (49 | (1u << 27)) &&
+	    p[28] == CORE_SCRATCH_ADDRESS + GPU_FENCE_AT && !p[29] && p[30] == 1, "bad completion packet");
+	client_scratch[GPU_FENCE_AT / 4] = 1;
+	*reg(G7_R(0x806)) = ring_at;
+	CHECK(hakios_gpu_done(1) && hakios_gpu_unmap(addr, 4096), "IB not retired");
+	CHECK(written(SMMU + smmu_context(&core_space) + SMMU_CB_TLBIASID, 2, 0) >= 0, "wrong ASID");
+	hakios_gpu_address_free(addr, 4096);
+	CHECK(hakios_gpu_address(4096) == addr, "IOVA not recycled");
+	hakios_gpu_stop();
+	CHECK(logged("shutdown PASS fence 1/1") && !hakios_gpu_ready(), "shutdown failed: %s", log_text);
+	unsigned count = write_count;
+	CHECK(!hakios_gpu_submit(&addr, &words, 1), "accepted job after stop");
+	hakios_adreno_quiesce();
+	CHECK(write_count == count, "touched hardware after stop");
+}
+
+static void
+gen7_no_firmware(void)
+{
+	const struct hakios_gen7 profile = { .chip_id = 0x07030002 };
+	gen7_probe(&profile, 4, true);
+	CHECK(logged("GPU stays off") && !service_starts && !write_count && !allocations,
+	    "started without firmware: %s", log_text);
+}
+
+static void
+gen7_client_fault(void)
+{
+	gen7_service();
+	vm_offset_t fsr = SMMU + smmu_context(&core_space) + SMMU_CB_FSR;
+	*reg(fsr) = 2;
+	hakios_gpu_report("test");
+	CHECK(written(fsr, SMMU_FSR_ALL, 0) < 0, "client report cleared an unrecovered fault");
+	hakios_gpu_stop();
+	CHECK(logged("shutdown FAIL") && !g7_slots && !hakios_gpu_ready(), "missed fault: %s", log_text);
+}
+
+static void
+gen7_lost_gx(void)
+{
+	gen7_service();
+	*reg(G7_M(0x1f8d0)) = 3;
+	uint64_t addr = GPU_ADDRESSES_START;
+	uint32_t words = 4;
+	gpu_recover = 1;
+	CHECK(!hakios_gpu_submit(&addr, &words, 1) && gpu_gx_lost, "ignored GX power loss");
+	CHECK(!hakios_gpu_recover() && !write_count, "attempted A6xx recovery");
+	hakios_adreno_quiesce();
+	CHECK(!hakios_gpu_ready() && !g7_slots && !g7_started &&
+	    written(G7_R(0x808), 3, 0) < 0, "unsafe shutdown with GX off");
+}
+
 static void
 gen7_quiesce(void)
 {
@@ -892,6 +993,8 @@ main(int argc, char **argv)
 		{ "gen7_triangle", gen7_triangle }, { "gen7_triangle_packets", gen7_triangle_packets },
 		{ "gen7_texture", gen7_texture }, { "gen7_linear", gen7_linear }, { "gen7_blend", gen7_blend },
 		{ "gen7_animation", gen7_animation },
+		{ "gen7_client", gen7_client }, { "gen7_lost_gx", gen7_lost_gx },
+		{ "gen7_no_firmware", gen7_no_firmware }, { "gen7_client_fault", gen7_client_fault },
 		{ "gen7_quiesce", gen7_quiesce }, { "gen7_bad_ack", gen7_bad_ack },
 		{ "quiesce_second_stream", quiesce_second_stream }, { "map_fails_between_levels", map_fails_between_levels },
 		{ "unmap_makes_no_tables", unmap_makes_no_tables }, { "stale_stop_measures_ahb", stale_stop_measures_ahb },

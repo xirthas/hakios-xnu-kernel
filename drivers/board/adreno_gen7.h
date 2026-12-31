@@ -1,7 +1,7 @@
 /*
- * Gen7.4.0 cold-start test, included by adreno.c to share its page tables,
- * cache maintenance and PAS helpers. No userspace submission, IRQ or idle
- * management. Run once per cold boot, with the test ramdisk.
+ * Gen7.4.0 cold boot and HakiosGPU backend, included by adreno.c to share its page tables,
+ * cache maintenance and PAS helpers. Keep the lowest OPP
+ * and poll completions for gpu=1. The adreno7 probes still stop immediately.
  *
  * Hardware references: KGSL gen7_reg.h, adreno_gen7_{gmu,hfi}.c,
  * gpucc-waipio.c (Lucid OLE) and the bring-up in UniXNU's Adreno driver.
@@ -215,7 +215,7 @@ g7_context(struct gpu_space *s, unsigned asid, unsigned sid)
 	if (!(rd(cb) & 1) || (rd(g7_smmu) & 0x401) != 0x400) {
 		return false;
 	}
-	/* Bind both the main and LPAC fetch streams to the same test pages.
+	/* Bind both the main and LPAC fetch streams to the same core page tables.
 	 * The secure SID pair is never attached. */
 	unsigned slots = s == &core_space ? 4 : 2;
 	for (unsigned i = 0; i < slots; i++) {
@@ -568,9 +568,8 @@ g7_power(const struct hakios_gen7 *p)
 	return true;
 }
 
-/* Only the fixed bootstrap packets below can reach the CP. Do not expose
- * the ring to userspace. Keep the Gen7 protected-register spans active
- * even for this short test (KGSL gen7_0_0_protected_regs on Gen7.4.0). */
+/* Only the kernel writes the ring. Keep KGSL gen7_0_0_protected_regs
+ * active for both the bootstrap and the Gen7.4.0 client's indirect buffers. */
 static const uint32_t g7_protect[CP_PROTECT_SLOTS] = {
 	PROTECT_RDONLY(0, 0x4ff), PROTECT_RDONLY(0x50b, 0x58), PROTECT_NORDWR(0x50e, 0),
 	PROTECT_NORDWR(0x510, 0), PROTECT_NORDWR(0x534, 0), PROTECT_RDONLY(0x5fb, 0x9d),
@@ -733,7 +732,7 @@ g7_prepare(uint32_t test)
 	restore[5] = 0x500;
 	restore[6] = 1;
 	to_memory(core_scratch.memory, core_scratch.size);
-	return (test < 5 || g7_surface(test)) && g7_context(&core_space, 2, 0);
+	return (test < 5 || g7_surface(test)) && g7_context(&core_space, G7_CORE_ASID, 0);
 }
 
 static bool g7_animating;
@@ -941,7 +940,7 @@ g7_present(volatile uint32_t *target)
 	}
 	space_commit(&core_space);
 	vm_offset_t cb = g7_smmu + smmu_context(&core_space);
-	wr(cb + SMMU_CB_TLBIASID, 2); /* same ASID as g7_context */
+	wr(cb + SMMU_CB_TLBIASID, G7_CORE_ASID); /* same ASID as g7_context */
 	wr(cb + SMMU_CB_TLBSYNC, 0);
 	hakios_barrier();
 	if (!g7_wait(cb + SMMU_CB_TLBSTATUS, 1, 0, "scanout TLB sync") ||
@@ -1070,13 +1069,70 @@ g7_command(const struct hakios_gen7 *p, uint32_t test)
 	return rendered && g7_verify_frame(target) && (test < 6 || g7_present(target));
 }
 
+/* GX is held by the OOB vote for the life of the service. Unlike
+ * A6xx, bits 0 and 1 of GFX_PWR_CLK_STATUS gate access to GX. */
+static bool
+g7_powered(void)
+{
+	return g7_started && g7_oob && g7_cp && !(rd(G7_M(0x1f8d0)) & 3);
+}
+
+static bool
+g7_faulted(void)
+{
+	return (g7_slots && space_faulted(&gmu_space)) ||
+	       (g7_slots > 2 && space_faulted(&core_space)) || rd(g7_smmu + SMMU_SGFSR);
+}
+
+/* Check the same reset and stream invariants on both orderly exits.
+ * Panic uses only g7_stop(), without polling, sleeping or logging. */
+static bool
+g7_release(void)
+{
+	bool ok = !g7_faulted();
+	unsigned slots = g7_slots;
+	g7_stop();
+	for (unsigned i = 0; i < slots; i++) {
+		if ((rd(g7_smmu + SMMU_S2CR(i)) & 0x30000) != SMMU_S2CR_FAULT) {
+			ok = false;
+		}
+	}
+	return ok && !rd(g7_smmu + SMMU_SGFSR) && rd(G7_RESET) == 1;
+}
+
 static void
-gen7_probe(const struct hakios_gen7 *p, uint32_t test)
+g7_shutdown(bool drained)
+{
+	unsigned slots = g7_slots;
+	uint32_t done = *(volatile uint32_t *)(core_scratch.memory + GPU_FENCE_AT);
+	bool idle = drained && done == gpu_fence && !gpu_gx_lost && g7_powered() &&
+	    g7_wait(G7_R(0x806), ~0u, ring_at, "last RPTR") &&
+	    g7_wait(G7_R(0x210), 1u << 23, 0, "last RBBM") && !rd(G7_R(0x821));
+	bool released = g7_release();
+	printf("adreno7: shutdown %s fence %u/%u idle %u global fault %#x reset %u detached %u\n",
+	    idle && released && slots == 6 ? "PASS" : "FAIL", done, gpu_fence, idle,
+	    rd(g7_smmu + SMMU_SGFSR), rd(G7_RESET), slots);
+}
+
+static void
+gen7_probe(const struct hakios_gen7 *p, uint32_t test, bool keep)
 {
 	if (p->chip_id != 0x07030002 || test > 11 || g7_gmu) {
 		return;
 	}
-	printf("adreno7: chip %#x test %u\n", p->chip_id, test);
+	if (keep) {
+		/* No power or DMA setup on a software-only Darwin image. */
+		static const char *const files[] = { "gmu_gen70000.bin", "a730_sqe.fw", "a730_zap.mdt", "a730_zap.b01" };
+		for (unsigned i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+			int disk;
+			uint64_t bytes = 0;
+			if (!hakios_image_file("fw", files[i], &bytes, &disk) || !bytes) {
+				printf("adreno7: missing /fw/%s, GPU stays off\n", files[i]);
+				return;
+			}
+		}
+	}
+	printf("adreno7: chip %#x test %u%s\n", p->chip_id, test, keep ? " for HakiosGPU" : "");
 	if (!g7_clocks()) {
 		printf("adreno7: stopped before GMU access\n");
 		return;
@@ -1109,20 +1165,20 @@ gen7_probe(const struct hakios_gen7 *p, uint32_t test)
 		if (ok && test >= 4) {
 			ok = g7_command(p, test);
 		}
-		bool fault = g7_slots && space_faulted(&gmu_space);
-		if (g7_slots > 2 && space_faulted(&core_space)) {
-			fault = true;
+		/* Only the bootstrap can become a service. A presentation test
+		 * maps scanout at the start of the client IOVA range. */
+		if (ok && keep && test == 4 && g7_slots == 6 && g7_powered() && !g7_faulted()) {
+			gpu_gen7 = p;
+			gpu.base = g7_gpu;
+			gpu.phys = p->gpu;
+			core_khz = p->min_khz;
+			printf("adreno7: keeping GX at %u kHz, polled fences, sysmem IBs\n", core_khz);
+			gpu_start_service();
+			return;
 		}
 		unsigned slots = g7_slots;
-		g7_stop();
-		/* Do not claim a successful test if the loader would inherit DMA. */
-		for (unsigned i = 0; i < slots; i++) {
-			if ((rd(g7_smmu + SMMU_S2CR(i)) & 0x30000) != SMMU_S2CR_FAULT) {
-				fault = true;
-			}
-		}
-		uint32_t global = rd(g7_smmu + SMMU_SGFSR), reset = rd(G7_RESET);
+		bool released = g7_release();
 		printf("adreno7: test %u %s global fault %#x reset %u detached %u\n", test,
-		    ok && !fault && !global && reset == 1 ? "PASS" : "FAIL", global, reset, slots);
+		    ok && released && !keep ? "PASS" : "FAIL", rd(g7_smmu + SMMU_SGFSR), rd(G7_RESET), slots);
 	}
 }

@@ -3261,7 +3261,15 @@ gpu_block_stop(void)
 	}
 }
 
+/* Only set after the Gen7 cold boot and store tests have succeeded.
+ * The two generations share the client ABI, allocator and fence page,
+ * but the power registers, SMMU ASID and completion events differ. */
+#define G7_CORE_ASID 2u
+static const struct hakios_gen7 *gpu_gen7;
 static void g7_stop(void);
+static bool g7_powered(void);
+static void g7_shutdown(bool drained);
+static bool gpu_kept;
 
 /*
  * The same when there is no time for asking: the kernel is on its way back to the loader (the
@@ -3271,9 +3279,13 @@ static void g7_stop(void);
 void
 hakios_adreno_quiesce(void)
 {
-	/* A diagnostic boot may be interrupted while its DMA mappings are live. */
+	/* A panic may interrupt either the cold boot or a live client.
+	 * No locks, fence waits or A6xx power registers on this path. */
+	if (gpu_gen7) {
+		gpu_kept = false;
+	}
 	g7_stop();
-	if (cx_off) {
+	if (gpu_gen7 || cx_off) {
 		return;
 	}
 	if (gmu_runs) {
@@ -3360,7 +3372,6 @@ hakios_adreno_quiesce(void)
 #define GMU_AHB_FENCE_STATUS_CLR GMU_WORD(0x9314)       /* the bits of ahb_fence_status written here are forgotten */
 #define GPU_RECOVERIES          64                      /* at most in one run: a program that hangs every submission fills no log with this */
 
-static bool gpu_kept;
 static uint32_t gpu_fence;              /* the number of the last submission */
 static uint32_t gpu_timed;              /* ... of the last whose times have been added up */
 static uint64_t gpu_ticks;              /* how long the core has worked on the submissions added up */
@@ -3477,6 +3488,10 @@ hakios_gpu_stop(void)
 			waited++;
 		}
 		core_stuck = !hakios_gpu_done(gpu_fence);
+		if (gpu_gen7) {
+			g7_shutdown(!core_stuck);
+			return;
+		}
 		printf("adreno: the run is about to end: the GPU is given back (%s after %u us)\n",
 		    core_stuck ? "STILL AT WORK" : "it had finished what it was given", 100 * waited);
 		gpu_block_stop();
@@ -3520,7 +3535,7 @@ hakios_adreno_core_mhz(void)
 bool
 hakios_gpu_parameter(uint32_t which, uint64_t *value)
 {
-	if (gpu_profile == NULL) { return false; }
+	if (!gpu_gen7 && !gpu_profile) { return false; }
 	switch (which) {
 	case 0x01:                              /* GPU_ID: none, the chip ID says it */
 	case 0x06:                              /* GMEM_BASE */
@@ -3531,10 +3546,11 @@ hakios_gpu_parameter(uint32_t which, uint64_t *value)
 		*value = 0;
 		return true;
 	case 0x02:                              /* GMEM_SIZE */
-		*value = gpu_profile->gmem_bytes;
+		/* KGSL gen7_4_0: 2 MiB of GMEM, highest bank bit 16. */
+		*value = gpu_gen7 ? 2u << 20 : gpu_profile->gmem_bytes;
 		return true;
 	case 0x03:                              /* CHIP_ID, with the speed bin above it */
-		*value = GPU_CHIP_ID | (uint64_t)speed_bin << 32;
+		*value = gpu_gen7 ? gpu_gen7->chip_id : GPU_CHIP_ID | (uint64_t)speed_bin << 32;
 		return true;
 	case 0x04:                              /* MAX_FREQ */
 		*value = core_khz * 1000ull;
@@ -3546,7 +3562,7 @@ hakios_gpu_parameter(uint32_t which, uint64_t *value)
 		*value = 1;
 		return true;
 	case 0x10:                              /* HIGHEST_BANK_BIT */
-		*value = gpu_profile->highest_bank_bit;
+		*value = gpu_gen7 ? 16 : gpu_profile->highest_bank_bit;
 		return true;
 	case 0x12:                              /* UBWC_SWIZZLE */
 		*value = 6;
@@ -3711,7 +3727,9 @@ hakios_gpu_unmap(uint64_t address, uint64_t size)
 	if (!gpu_kept) {
 		return true;            /* (the GPU given back: its SMMU context is off, and its registers not to be touched) */
 	}
-	wr(smmu.base + context + SMMU_CB_TLBIASID, core_space.context);
+	/* Gen7 uses ASID 2 in context 0. Invalidate the ASID written
+	 * into TTBR0 before a client can recycle this range. */
+	wr(smmu.base + context + SMMU_CB_TLBIASID, gpu_gen7 ? G7_CORE_ASID : core_space.context);
 	wr(smmu.base + context + SMMU_CB_TLBSYNC, 1);
 	/* (the pages go back to the system once this returns: what the TLB held of them is gone first, 10 ms at most) */
 	for (int i = 0; i < 1000 && (rd(smmu.base + context + SMMU_CB_TLBSTATUS) & 1); i++) {
@@ -3873,6 +3891,14 @@ gx_on(const char *when)
 	if (gpu_gx_lost) {
 		return false;
 	}
+	if (gpu_gen7) {
+		if (g7_powered()) {
+			return true;
+		}
+		gpu_gx_lost = true;
+		printf("adreno7: lost GX during %s, refusing further submissions\n", when);
+		return false;
+	}
 	status = rd(gmu.base + GMU_SPTPRAC_PWR_CLK_STATUS);
 	if ((status & 0xc0) == 0) {
 		return true;
@@ -3912,7 +3938,12 @@ hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t cou
 	if (count > RING_WORDS / 4) {
 		return 0;               /* (more than the ring holds: and 26 + 4 x count wraps from 2^30 on) */
 	}
-	wanted = 26 + 4 * count;
+	/* Gen7 adds two thread selects, cache invalidation and a
+	 * memory-write wait. Reserve the full worst case before emitting. */
+	wanted = (gpu_gen7 ? 32 : 26) + 4 * count;
+	if (wanted >= RING_WORDS || !count) {
+		return 0;
+	}
 
 	/*
 	 * (the run is ending, or has given the GPU back: its core has no power, and a register of it would hang the bus. The
@@ -3937,6 +3968,14 @@ hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t cou
 	if (++gpu_fence == 0) {
 		gpu_fence = 1;
 	}
+	if (gpu_gen7) {
+		/* Concurrent binning is disabled by ME_INIT. Synchronize and
+		 * select BR for our sysmem IBs, then drop stale cache lines. */
+		ring_command(0x17, 1); /* CP_THREAD_CONTROL */
+		ring(0x80000001);
+		ring_command(CP_EVENT_WRITE, 1);
+		ring(51); /* CACHE_INVALIDATE7 */
+	}
 	ring_time(gpu_fence, 0);
 	ring_command(CP_EVENT_WRITE, 1);
 	ring(EVENT_INVALIDATE_DEPTH);
@@ -3948,13 +3987,22 @@ hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t cou
 		ring((uint32_t)(addresses[i] >> 32));
 		ring(words[i]);
 	}
-	if (gpu_exact) {
+	if (gpu_gen7) {
+		/* An IB can change the active thread. Rejoin it before the
+		 * completion write, including stores issued by the CP itself. */
+		ring_command(0x17, 1);
+		ring(0x80000001);
+		ring_command(0x12, 0); /* CP_WAIT_MEM_WRITES */
+	}
+	if (gpu_exact || gpu_gen7) {
 		ring_command(CP_WAIT_FOR_IDLE, 0);      /* the time is the pipeline's, not the command processor's, which is ahead of it */
 	}
 	ring_time(gpu_fence, 1);
 	ring_register(CP_SCRATCH_REG2, gpu_fence);
 	ring_command(CP_EVENT_WRITE, 4);
-	ring(EVENT_CACHE_FLUSH);
+	/* A7xx CACHE_CLEAN with a 32-bit timestamp. Poll the shared
+	 * fence as on A6xx, without requesting an unhandled interrupt. */
+	ring(gpu_gen7 ? 49 | (1u << 27) : EVENT_CACHE_FLUSH);
 	ring(CORE_SCRATCH_ADDRESS + GPU_FENCE_AT);
 	ring(0);
 	ring(gpu_fence);
@@ -3997,7 +4045,9 @@ hakios_gpu_report(const char *why)
 	    (uint64_t)rd(gpu.base + CP_IB1_BASE + 4) << 32 | rd(gpu.base + CP_IB1_BASE), rd(gpu.base + CP_IB1_REM_SIZE),
 	    (uint64_t)rd(gpu.base + CP_IB2_BASE + 4) << 32 | rd(gpu.base + CP_IB2_BASE), rd(gpu.base + CP_IB2_REM_SIZE));
 	step = 0;
-	if (space_faulted(&core_space)) {
+	/* Gen7 has no recovery yet. Leave its fault latched for the
+	 * shutdown check even if a client has already requested a report. */
+	if (space_faulted(&core_space) && !gpu_gen7) {
 		wr(smmu.base + context + SMMU_CB_FSR, SMMU_FSR_ALL);    /* so that the next one shows */
 	}
 }
@@ -4060,7 +4110,7 @@ hakios_gpu_recover(void)
 {
 	uint32_t fence_status;
 
-	if (!gpu_kept || !gpu_recover || gpu_gx_lost) {
+	if (gpu_gen7 || !gpu_kept || !gpu_recover || gpu_gx_lost) {
 		return false;
 	}
 	if (gpu_recoveries >= GPU_RECOVERIES) {
@@ -4604,8 +4654,37 @@ blocks_of_board(void)
 	return true;
 }
 
-/* Share the DMA allocator and firmware reader. The Gen7 experiment never
- * sets gpu_kept, so neither the A6xx shutdown sequence nor Metal can use it. */
+/* Register the same IOKit service only after the hardware is ready.
+ * Gen7 has a live RPTR in scratch and restore data on the next page:
+ * retain both instead of clearing the whole scratch area. */
+static void
+gpu_start_service(void)
+{
+	gpu_free[0].start = GPU_ADDRESSES_START;
+	gpu_free[0].size = GPU_ADDRESSES_SIZE;
+	gpu_free_count = 1;
+	if (!gpu_gen7) {
+		bzero((void *)core_scratch.memory, 4096);
+		to_memory(core_scratch.memory, 4096);
+		PE_parse_boot_argn("gpu_exact", &gpu_exact, sizeof(gpu_exact));
+		PE_parse_boot_argn("gpu_recover", &gpu_recover, sizeof(gpu_recover));
+	}
+	PE_parse_boot_argn("gpu_log", &gpu_log, sizeof(gpu_log));
+	/* Address granularity must not change under a live buffer. */
+	PE_parse_boot_argn("gpu_va", &gpu_va, sizeof(gpu_va));
+	gpu_kept = true;
+	quiet = true;
+	printf("adreno: THE GPU STAYS ON for the system to draw with: the service HakiosGPU\n");
+	if (gpu_va != 0) {
+		printf("adreno: the 3D core's addresses: %#llx..%#llx are the kernel's to give, "
+		    "%llu KB a time%s (gpu_va=%u)\n", GPU_ADDRESSES_START,
+		    GPU_ADDRESSES_START + GPU_ADDRESSES_SIZE - 1, GPU_ADDRESS_GRANULE >> 10,
+		    gpu_va >= 2 ? ", with that much again left unmapped after every buffer" : "",
+		    gpu_va);
+	}
+	HakiosGPUStart();
+}
+
 #include "adreno_gen7.h"
 
 void
@@ -4627,7 +4706,13 @@ hakios_adreno_init(void)
 	 * 11 double-buffered animation with panel scan counters. */
 	uint32_t test = 0;
 	if (board && board->gen7.chip_id && PE_parse_boot_argn("adreno7", &test, sizeof(test)) && test) {
-		gen7_probe(&board->gen7, test);
+		gen7_probe(&board->gen7, test, false);
+		return;
+	}
+	/* gpu=1 keeps the board's Gen7 GPU for HakiosGPU after the CP
+	 * store check. Explicit adreno7 tests always run in isolation. */
+	if (board && board->gen7.chip_id && PE_parse_boot_argn("gpu", &only, sizeof(only)) && only == 1) {
+		gen7_probe(&board->gen7, 4, true);
 		return;
 	}
 	if (!hakios_board_has(HAKIOS_HAS_GPU_A660)) {
@@ -4718,27 +4803,7 @@ hakios_adreno_init(void)
 	PE_parse_boot_argn("adreno_keep", &keep, sizeof(keep));
 	if (keep) {
 		if (done >= 21 && failed == 0 && core_runs) {        /* (step 22 asked for and failed: a core not to be kept) */
-			gpu_free[0].start = GPU_ADDRESSES_START;
-			gpu_free[0].size = GPU_ADDRESSES_SIZE;
-			gpu_free_count = 1;
-			bzero((void *)core_scratch.memory, 4096);
-			to_memory(core_scratch.memory, 4096);
-			PE_parse_boot_argn("gpu_exact", &gpu_exact, sizeof(gpu_exact));
-			PE_parse_boot_argn("gpu_log", &gpu_log, sizeof(gpu_log));
-			PE_parse_boot_argn("gpu_recover", &gpu_recover, sizeof(gpu_recover));
-			/* before any client exists: gpu_address_span() must not change under a live buffer */
-			PE_parse_boot_argn("gpu_va", &gpu_va, sizeof(gpu_va));
-			gpu_kept = true;
-			quiet = true;
-			printf("adreno: THE GPU STAYS ON for the system to draw with: the service HakiosGPU\n");
-			if (gpu_va != 0) {
-				printf("adreno: the 3D core's addresses: %#llx..%#llx are the kernel's to give, "
-				    "%llu KB a time%s (gpu_va=%u)\n", GPU_ADDRESSES_START,
-				    GPU_ADDRESSES_START + GPU_ADDRESSES_SIZE - 1, GPU_ADDRESS_GRANULE >> 10,
-				    gpu_va >= 2 ? ", with that much again left unmapped after every buffer" : "",
-				    gpu_va);
-			}
-			HakiosGPUStart();
+			gpu_start_service();
 			return;
 		}
 		if (!by_itself) {
